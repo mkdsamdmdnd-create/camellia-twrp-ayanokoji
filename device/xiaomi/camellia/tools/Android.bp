@@ -1,0 +1,42 @@
+//
+// Copyright (C) 2026 camellia-twrp-ayanokoji
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+cc_binary {
+    name: "dmremove",
+    recovery: true,
+    srcs: ["dmremove.c"],
+    cflags: [
+        "-D__ANDROID_BUILD__",
+        "-O2",
+        "-Wall",
+        "-Wno-unused-parameter",
+    ],
+}
+
+cc_binary {
+    name: "dmctl",
+    recovery: true,
+    srcs: ["dmctl.c"],
+    cflags: [
+        "-D__ANDROID_BUILD__",
+        "-O2",
+        "-Wall",
+        "-Wno-unused-parameter",
+    ],
+}
+
+cc_binary {
+    name: "payload_tool",
+    recovery: true,
+    srcs: ["payload_tool.c"],
+    cflags: [
+        "-D__ANDROID_BUILD__",
+        "-O2",
+        "-Wall",
+        "-Wno-unused-parameter",
+        "-Wno-unused-function",
+    ],
+}

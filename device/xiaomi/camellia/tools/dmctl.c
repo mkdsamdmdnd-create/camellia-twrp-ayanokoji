@@ -7,6 +7,10 @@
  *   dmctl map <name> <rw|ro> <phys_dev:phys_start:len_sectors> ...
  */
 #include <stdint.h>
+#ifdef __ANDROID_BUILD__
+#include <errno.h>
+#include <unistd.h>
+#endif
 
 #define AT_FDCWD (-100)
 #define O_RDWR 2
@@ -35,7 +39,9 @@
 #define DM_STATUS_TABLE_FLAG    (1U << 4)
 #define DM_ACTIVE_PRESENT_FLAG  (1U << 5)
 
+#ifndef ENXIO
 #define ENXIO 6
+#endif
 
 #define SYS_ioctl      29
 #define SYS_mknodat    33
@@ -86,6 +92,7 @@ struct timespec_min {
     long tv_nsec;
 };
 
+#ifndef __ANDROID_BUILD__
 static inline long sys1(long nr, long a0) {
     register long x8 __asm__("x8") = nr;
     register long x0 __asm__("x0") = a0;
@@ -131,6 +138,32 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
     return x0;
 }
+#else
+static inline long sys1(long nr, long a0) {
+    long r = syscall(nr, a0);
+    return r < 0 ? -errno : r;
+}
+
+static inline long sys2(long nr, long a0, long a1) {
+    long r = syscall(nr, a0, a1);
+    return r < 0 ? -errno : r;
+}
+
+static inline long sys3(long nr, long a0, long a1, long a2) {
+    long r = syscall(nr, a0, a1, a2);
+    return r < 0 ? -errno : r;
+}
+
+static inline long sys4(long nr, long a0, long a1, long a2, long a3) {
+    long r = syscall(nr, a0, a1, a2, a3);
+    return r < 0 ? -errno : r;
+}
+
+static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    long r = syscall(nr, a0, a1, a2, a3, a4, a5);
+    return r < 0 ? -errno : r;
+}
+#endif
 
 static unsigned str_len(const char *s) {
     unsigned n = 0;
@@ -506,6 +539,7 @@ int dm_main(long argc, char **argv) {
     return rc;
 }
 
+#ifndef __ANDROID_BUILD__
 __attribute__((naked)) void _start(void) {
     __asm__ volatile(
         "ldr x0, [sp]\n"
@@ -515,3 +549,8 @@ __attribute__((naked)) void _start(void) {
         "svc #0\n"
     );
 }
+#else
+int main(int argc, char **argv) {
+    return dm_main((long)argc, argv);
+}
+#endif

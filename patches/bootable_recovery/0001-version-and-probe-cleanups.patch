@@ -1,0 +1,96 @@
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index 2766b4c..240ffad 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -411,8 +411,8 @@ clear:
+ 	TWPartition* ven = PartitionManager.Find_Partition_By_Path("/vendor");
+ 	TWPartition* odm = PartitionManager.Find_Partition_By_Path("/odm");
+ 	if (recovery_mode && !parse_userdata) {
+-		if (ven) ven->Mount(Display_Error);
+-		if (odm) odm->Mount(Display_Error);
++		if (ven) ven->Mount(false);
++		if (odm) odm->Mount(false);
+ 
+ 		Process_ResetProps(ven, odm);
+ 		parse_userdata = true;
+@@ -436,10 +436,10 @@ clear:
+ 	}
+ #endif
+ 
+-	if (odm) odm->UnMount(Display_Error);
++	if (odm) odm->UnMount(false);
+ 	if (recovery_mode)
+ 		Process_Keymaster_Version(ven, false);
+-	if (ven) ven->UnMount(Display_Error);
++	if (ven) ven->UnMount(false);
+ 	return true;
+ }
+ 
+@@ -475,9 +475,9 @@ void TWPartitionManager::Setup_Fstab_Partitions(bool Display_Error) {
+ 		TWPartition* ven = PartitionManager.Find_Partition_By_Path("/vendor");
+ 		if (sys) {
+ 			if (sys->Get_Super_Status()) {
+-				sys->Mount(Display_Error);
++				sys->Mount(false);
+ 				if (ven) {
+-					ven->Mount(Display_Error);
++					ven->Mount(false);
+ 				}
+ 	#ifdef TW_EXCLUDE_APEX
+ 				LOGINFO("Apex is disabled in this build\n");
+@@ -495,9 +495,9 @@ void TWPartitionManager::Setup_Fstab_Partitions(bool Display_Error) {
+ 		}
+ 	#ifndef USE_VENDOR_LIBS
+ 		if (ven)
+-			ven->UnMount(Display_Error);
++			ven->UnMount(false);
+ 		if (sys)
+-			sys->UnMount(Display_Error);
++			sys->UnMount(false);
+ 	#endif
+ 
+ 		if (!datamedia && !settings_partition && Find_Partition_By_Path("/sdcard") == NULL && Find_Partition_By_Path("/internal_sd") == NULL && Find_Partition_By_Path("/internal_sdcard") == NULL && Find_Partition_By_Path("/emmc") == NULL) {
+@@ -1874,7 +1874,7 @@ void TWPartitionManager::Update_System_Details(void) {
+ 
+ 	gui_msg("update_part_details=Updating partition details...");
+ 	for (iter = Partitions.begin(); iter != Partitions.end(); iter++) {
+-		(*iter)->Update_Size(true);
++		(*iter)->Update_Size(false);
+ 		if ((*iter)->Can_Be_Mounted) {
+ 			if ((*iter)->Mount_Point == Get_Android_Root_Path()) {
+ 				int backup_display_size = (int)((*iter)->Backup_Size / 1048576LLU);
+@@ -3583,7 +3583,7 @@ bool TWPartitionManager::Prepare_Super_Volume(TWPartition* twrpPart) {
+ 	}
+ 
+ 	twrpPart->Set_Block_Device(fstabEntry.blk_device);
+-	twrpPart->Update_Size(true);
++	twrpPart->Update_Size(false);
+ 	twrpPart->Set_Can_Be_Backed_Up(false);
+ 	twrpPart->Set_Can_Be_Wiped(false);
+ 	if (access(("/dev/block/bootdevice/by-name/" + bare_partition_name).c_str(), F_OK) == -1) {
+diff --git a/twrp-functions.cpp b/twrp-functions.cpp
+index 1a404c6..83df0b5 100644
+--- a/twrp-functions.cpp
++++ b/twrp-functions.cpp
+@@ -882,7 +882,7 @@ string TWFunc::Partition_Property_Get(string Prop_Name, TWPartitionManager &Part
+ 	std::vector<string> buildprop;
+ 	string propvalue;
+ 	string prop_file;
+-	if (!PartitionManager.Mount_By_Path(Mount_Point, true))
++	if (!PartitionManager.Mount_By_Path(Mount_Point, false))
+ 		return propvalue;
+ 	if (Mount_Point == PartitionManager.Get_Android_Root_Path()) {
+ 		prop_file = Mount_Point + "/system/" + prop_file_name;
+diff --git a/variables.h b/variables.h
+index cfc8687..ee4c5d5 100755
+--- a/variables.h
++++ b/variables.h
+@@ -17,7 +17,7 @@
+ #ifndef _VARIABLES_HEADER_
+ #define _VARIABLES_HEADER_
+ 
+-#define TW_MAIN_VERSION_STR       "3.7.1_12"
++#define TW_MAIN_VERSION_STR       "3.8.0"
+ #define TW_VERSION_STR TW_MAIN_VERSION_STR TW_DEVICE_VERSION
+ #define TW_SETTINGS_FILE            ".twrps"
+ #define TW_RECOVERY_NAME            "TWRP"

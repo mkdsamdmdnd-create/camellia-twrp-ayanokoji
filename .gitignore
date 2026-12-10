@@ -8,6 +8,10 @@
 *.apk
 *.log
 
+# Allow device tree prebuilt dtbo and vendor firmware blobs
+!device/xiaomi/camellia/prebuilt/*.img
+!device/xiaomi/camellia/recovery/root/vendor/firmware/*.bin
+
 # Compiled objects and AArch64 ELF binaries (built via Makefile)
 *.o
 *.pyc

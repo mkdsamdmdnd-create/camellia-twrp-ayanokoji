@@ -1,0 +1,901 @@
+diff --git a/gui/theme/common/portrait.xml b/gui/theme/common/portrait.xml
+index 8b5324b..7940c18 100755
+--- a/gui/theme/common/portrait.xml
++++ b/gui/theme/common/portrait.xml
+@@ -177,6 +177,7 @@
+ 		<page name="main">
+ 			<action>
+ 				<actions>
++					<action function="set">tw_screen_timeout_secs=0</action>
+ 					<action function="set">tw_clear_destination=main2</action>
+ 					<action function="page">clear_vars</action>
+ 				</actions>
+@@ -192,7 +193,19 @@
+ 			</text>
+ 
+ 			<text style="text_m">
+-				<condition var1="tw_no_cpu_temp" var2="0"/>
++				<conditions>
++					<condition var1="tw_no_cpu_temp" var2="0"/>
++					<condition var1="tw_has_boot_slots" var2="1"/>
++				</conditions>
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>%tw_version%  [Slot %tw_active_slot%]</text>
++			</text>
++
++			<text style="text_m">
++				<conditions>
++					<condition var1="tw_no_cpu_temp" var2="0"/>
++					<condition var1="tw_has_boot_slots" op="!=" var2="1"/>
++				</conditions>
+ 				<placement x="%col1_x_header%" y="%row4_header_y%"/>
+ 				<text>%tw_version%</text>
+ 			</text>
+@@ -339,6 +352,7 @@
+ 					<condition var1="tw_filename" op="modified"/>
+ 				</conditions>
+ 				<actions>
++					<action function="set">tw_vbmeta_disable=0</action>
+ 					<action function="set">tw_is_slot_part=0</action>
+ 					<action function="page">flashimage_confirm</action>
+ 				</actions>
+@@ -681,6 +695,33 @@
+ 				<listtype name="flashimg"/>
+ 			</partitionlist>
+ 
++			<checkbox>
++				<conditions>
++					<condition var1="tw_flash_partition" var2="/vbmeta;"/>
++				</conditions>
++				<placement x="%indent%" y="%row17a_y%"/>
++				<text>Disable verification</text>
++				<data variable="tw_vbmeta_disable"/>
++			</checkbox>
++
++			<checkbox>
++				<conditions>
++					<condition var1="tw_flash_partition" var2="/vbmeta_system;"/>
++				</conditions>
++				<placement x="%indent%" y="%row17a_y%"/>
++				<text>Disable verification</text>
++				<data variable="tw_vbmeta_disable"/>
++			</checkbox>
++
++			<checkbox>
++				<conditions>
++					<condition var1="tw_flash_partition" var2="/vbmeta_vendor;"/>
++				</conditions>
++				<placement x="%indent%" y="%row17a_y%"/>
++				<text>Disable verification</text>
++				<data variable="tw_vbmeta_disable"/>
++			</checkbox>
++
+ 			<button style="checkbox">
+ 				<conditions>
+ 					<condition var1="tw_is_slot_part" op="=" var2="1"/>
+@@ -706,6 +747,9 @@
+ 			</button>
+ 
+ 			<slider>
++				<conditions>
++					<condition var1="tw_vbmeta_disable" op="!=" var2="1"/>
++				</conditions>
+ 				<text>{@swipe_flash=Swipe to confirm Flash}</text>
+ 				<actions>
+ 					<action function="set">tw_back=flashimage_confirm</action>
+@@ -719,6 +763,25 @@
+ 				<action function="flashimage"/>
+ 			</slider>
+ 
++			<slider>
++				<conditions>
++					<condition var1="tw_vbmeta_disable" var2="1"/>
++				</conditions>
++				<text>Swipe to flash with verification disabled</text>
++				<actions>
++					<action function="set">tw_back=flashimage_confirm</action>
++					<action function="set">tw_action=flashimage</action>
++					<action function="set">tw_has_action2=0</action>
++					<action function="set">tw_action_text1={@flashing_image=Flashing Image...}</action>
++					<action function="set">tw_action_text2=</action>
++					<action function="set">tw_complete_text1={@image_flashed_verity_off=Image flashed with verification disabled}</action>
++					<action function="page">action_page</action>
++					<action function="cmd">/system/bin/vbmeta-flash.sh "%tw_flash_partition%" "%tw_zip_location%" "%tw_file%" "%tw_flash_both_slots%"</action>
++					<action function="set">tw_vbmeta_disable=0</action>
++					<action function="set">tw_flash_both_slots=0</action>
++				</actions>
++			</slider>
++
+ 			<action>
+ 				<touch key="back"/>
+ 				<actions>
+@@ -1103,8 +1166,9 @@
+ 				<text>{@wipe_enc_btn=Wipe Encryption}</text>
+ 				<actions>
+ 					<action function="set">tw_back=wipe</action>
+-					<action function="set">tw_action=wipe</action>
+-					<action function="set">tw_action_param=DATAMEDIA</action>
++					<action function="set">tw_action=cmd</action>
++					<action function="set">tw_action_param=/system/bin/format-data.sh</action>
++					<action function="set">tw_has_action2=0</action>
+ 					<action function="set">tw_has_action2=0</action>
+ 					<action function="set">tw_text1={@wipe_enc_confirm=Wipe Encryption from Data?}</action>
+ 					<action function="set">tw_text2=</action>
+@@ -1275,8 +1339,9 @@
+ 				<condition var1="tw_confirm_formatdata" op="=" var2="yes"/>
+ 				<actions>
+ 					<action function="set">tw_back=formatdata</action>
+-					<action function="set">tw_action=wipe</action>
+-					<action function="set">tw_action_param=DATAMEDIA</action>
++					<action function="set">tw_action=cmd</action>
++					<action function="set">tw_action_param=/system/bin/format-data.sh</action>
++					<action function="set">tw_has_action2=0</action>
+ 					<action function="set">tw_action_text1={@formatting_data=Formatting Data...}</action>
+ 					<action function="set">tw_complete_text1={@format_data_complete=Data Format Complete}</action>
+ 					<action function="page">action_page</action>
+@@ -3220,12 +3285,22 @@
+ 
+ 			<text style="text_m">
+ 				<condition var1="tw_has_boot_slots" var2="1"/>
+-				<placement x="%center_x%" y="%row17_y%" placement="5"/>
++				<placement x="%center_x%" y="%row15a_y%" placement="5"/>
+ 				<text>{@current_boot_slot=Current Slot: %tw_active_slot%}</text>
+ 			</text>
+ 
+-			<button style="main_button">
++			<checkbox>
+ 				<condition var1="tw_has_boot_slots" var2="1"/>
++				<placement x="%indent%" y="%row17a_y%"/>
++				<text>Disable VBMeta on target slot</text>
++				<data variable="tw_slot_disable_vbmeta"/>
++			</checkbox>
++
++			<button style="main_button">
++				<conditions>
++					<condition var1="tw_has_boot_slots" var2="1"/>
++					<condition var1="tw_slot_disable_vbmeta" op="!=" var2="1"/>
++				</conditions>
+ 				<placement x="%indent%" y="%row19_y%"/>
+ 				<text>{@boot_slot_a=Slot A}</text>
+ 				<actions>
+@@ -3241,7 +3316,32 @@
+ 			</button>
+ 
+ 			<button style="main_button">
+-				<condition var1="tw_has_boot_slots" var2="1"/>
++				<conditions>
++					<condition var1="tw_has_boot_slots" var2="1"/>
++					<condition var1="tw_slot_disable_vbmeta" var2="1"/>
++				</conditions>
++				<placement x="%indent%" y="%row19_y%"/>
++				<text>{@boot_slot_a=Slot A} (+VBMeta Off)</text>
++				<actions>
++					<action function="set">tw_back=reboot</action>
++					<action function="set">tw_action=cmd</action>
++					<action function="set">tw_action_param=/system/bin/twrp-tools.sh disable-vbmeta a</action>
++					<action function="set">tw_has_action2=1</action>
++					<action function="set">tw_action2=setbootslot</action>
++					<action function="set">tw_action2_param=A</action>
++					<action function="set">tw_slot_disable_vbmeta=0</action>
++					<action function="set">tw_action_text1=Disabling VBMeta &amp; Switching Slot...</action>
++					<action function="set">tw_action_text2=</action>
++					<action function="set">tw_complete_text1=Slot Changed (VBMeta Disabled)</action>
++					<action function="page">action_page</action>
++				</actions>
++			</button>
++
++			<button style="main_button">
++				<conditions>
++					<condition var1="tw_has_boot_slots" var2="1"/>
++					<condition var1="tw_slot_disable_vbmeta" op="!=" var2="1"/>
++				</conditions>
+ 				<placement x="%center_x%" y="%row19_y%"/>
+ 				<text>{@boot_slot_b=Slot B}</text>
+ 				<actions>
+@@ -3256,6 +3356,29 @@
+ 				</actions>
+ 			</button>
+ 
++			<button style="main_button">
++				<conditions>
++					<condition var1="tw_has_boot_slots" var2="1"/>
++					<condition var1="tw_slot_disable_vbmeta" var2="1"/>
++				</conditions>
++				<placement x="%center_x%" y="%row19_y%"/>
++				<text>{@boot_slot_b=Slot B} (+VBMeta Off)</text>
++				<actions>
++					<action function="set">tw_back=reboot</action>
++					<action function="set">tw_action=cmd</action>
++					<action function="set">tw_action_param=/system/bin/twrp-tools.sh disable-vbmeta b</action>
++					<action function="set">tw_has_action2=1</action>
++					<action function="set">tw_action2=setbootslot</action>
++					<action function="set">tw_action2_param=B</action>
++					<action function="set">tw_slot_disable_vbmeta=0</action>
++					<action function="set">tw_action_text1=Disabling VBMeta &amp; Switching Slot...</action>
++					<action function="set">tw_action_text2=</action>
++					<action function="set">tw_complete_text1=Slot Changed (VBMeta Disabled)</action>
++					<action function="page">action_page</action>
++				</actions>
++			</button>
++
++
+ 			<action>
+ 				<touch key="home"/>
+ 				<action function="page">main</action>
+@@ -3864,6 +3987,62 @@
+ 
+ 			<listbox style="advanced_listbox">
+ 				<placement x="%indent%" y="%row13a_y%" w="%content_width%" h="%listbox_advanced_height%"/>
++				<listitem name="Root">
++					<actions>
++						<action function="set">tw_back=advanced</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/twrp install /system/bin/magisk.zip</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Flash Magisk?</action>
++						<action function="set">tw_text2=Installs Magisk from the bundled zip</action>
++						<action function="set">tw_text3=Do not power off while flashing.</action>
++						<action function="set">tw_text4=</action>
++						<action function="set">tw_action_text1=Flashing Magisk...</action>
++						<action function="set">tw_action_text2=</action>
++						<action function="set">tw_complete_text1=Magisk flashed - reboot to system</action>
++						<action function="set">tw_slider_text=Swipe to Root</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++				<listitem name="Flash Partial Partitions">
++					<actions>
++						<action function="set">tw_partial_src_full=</action>
++						<action function="set">tw_partial_src_file=</action>
++						<action function="page">partial_pick_src</action>
++					</actions>
++				</listitem>
++				<listitem name="Partition Doctor &amp; Smart Mount">
++					<action function="page">partdoc_menu</action>
++				</listitem>
++				<listitem name="Dynamic Partitions (lpmeta)">
++					<condition var1="tw_is_super" op="=" var2="1"/>
++					<action function="page">lpmeta_menu</action>
++				</listitem>
++				<listitem name="Backup Critical (IMEI/NVRAM/Persist)">
++					<actions>
++						<action function="set">tw_back=advanced</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/twrp-tools.sh backup-imei</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Backup Critical Partitions?</action>
++						<action function="set">tw_text2=NVRAM, NVData, Persist, Protect, Proinfo</action>
++						<action function="set">tw_action_text1=Backing up critical partitions...</action>
++						<action function="set">tw_complete_text1=Critical Backup Complete</action>
++						<action function="set">tw_slider_text=Swipe to Backup</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++				<listitem name="Export All Logs (Debug Bundle)">
++					<actions>
++						<action function="set">tw_back=advanced</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/twrp-tools.sh export-logs</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_action_text1=Exporting recovery &amp; debug logs...</action>
++						<action function="set">tw_complete_text1=Debug Logs Exported</action>
++						<action function="page">action_page</action>
++					</actions>
++				</listitem>
+ 				<listitem name="{@change_twrp_folder_btn=Change TWRP folder}">
+ 					<condition var1="tw_is_decrypted" var2="1"/>
+ 					<action function="page">changeTwrpFolder</action>
+@@ -5843,5 +6022,613 @@
+ 				</actions>
+ 			</action>
+ 		</page>
++		<page name="partdoc_menu">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>Partition Doctor</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>Scan, Repair &amp; Smart Mount (Slot %tw_active_slot%)</text>
++			</text>
++
++			<listbox style="advanced_listbox">
++				<placement x="%indent%" y="%row2a_y%" w="%content_width%" h="%listbox_advanced_height%"/>
++				<listitem name="Full Health Scan &amp; Corruption Audit">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc scan</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_action_text1=Scanning GPT, super &amp; filesystems...</action>
++						<action function="set">tw_complete_text1=Health Audit Complete</action>
++						<action function="page">action_page</action>
++					</actions>
++				</listitem>
++				<listitem name="Smart Mount Every Partition (Auto Fallback)">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc mount-all</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_action_text1=Smart mounting all partitions...</action>
++						<action function="set">tw_complete_text1=Smart Mount Complete</action>
++						<action function="page">action_page</action>
++					</actions>
++				</listitem>
++				<listitem name="Mount Slot B Dynamic ROM (/system..product)">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc mount-slot b</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_action_text1=Mapping &amp; mounting Slot B...</action>
++						<action function="set">tw_complete_text1=Slot B Mounted</action>
++						<action function="page">action_page</action>
++					</actions>
++				</listitem>
++				<listitem name="Mount Slot A Dynamic ROM (/system..product)">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc mount-slot a</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_action_text1=Mapping &amp; mounting Slot A...</action>
++						<action function="set">tw_complete_text1=Slot A Mounted</action>
++						<action function="page">action_page</action>
++					</actions>
++				</listitem>
++				<listitem name="Unmount Rescue &amp; Dynamic Mounts">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc umount-all</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_action_text1=Unmounting rescue targets...</action>
++						<action function="set">tw_complete_text1=Unmounted</action>
++						<action function="page">action_page</action>
++					</actions>
++				</listitem>
++				<listitem name="Heal / Restore Super DM Mappings">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc sync-slot-dm restore</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_action_text1=Restoring native slot DM maps...</action>
++						<action function="set">tw_complete_text1=DM Maps Restored</action>
++						<action function="page">action_page</action>
++					</actions>
++				</listitem>
++				<listitem name="Safe Repair Corruptions (Non-Destructive)">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc repair-all safe</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Run Safe Non-Destructive Repair?</action>
++						<action function="set">tw_text2=Fixes liblp twin, GPT &amp; safe fsck preen</action>
++						<action function="set">tw_action_text1=Running safe repairs...</action>
++						<action function="set">tw_complete_text1=Safe Repair Complete</action>
++						<action function="set">tw_slider_text=Swipe for Safe Repair</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++				<listitem name="Deep Repair Corruptions (Force fsck + Journal)">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc repair-all deep</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Run Deep Filesystem Repair?</action>
++						<action function="set">tw_text2=Backup SB restore, forced fsck &amp; journal fix</action>
++						<action function="set">tw_action_text1=Running deep corruption repair...</action>
++						<action function="set">tw_complete_text1=Deep Repair Complete</action>
++						<action function="set">tw_slider_text=Swipe for Deep Repair</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++				<listitem name="Emergency Snapshot (GPT + Super + Critical)">
++					<actions>
++						<action function="set">tw_back=partdoc_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/partdoc emergency-snapshot</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Create Emergency Recovery Snapshot?</action>
++						<action function="set">tw_text2=Saves GPT, super metadata &amp; critical parts</action>
++						<action function="set">tw_action_text1=Saving emergency snapshot...</action>
++						<action function="set">tw_complete_text1=Emergency Snapshot Complete</action>
++						<action function="set">tw_slider_text=Swipe to Snapshot</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++			</listbox>
++
++			<text style="text_m_accent">
++				<placement x="%center_x%" y="%row17_y%" placement="5"/>
++				<text>Log saved to /tmp/partdoc.log</text>
++			</text>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="page">advanced</action>
++			</action>
++		</page>
++
++		<page name="lpmeta_menu">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>Dynamic Partitions</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>Super Manager (Slot %tw_active_slot%)</text>
++			</text>
++
++			<listbox style="advanced_listbox">
++				<placement x="%indent%" y="%row2a_y%" w="%content_width%" h="%listbox_advanced_height%"/>
++				<listitem name="Show Super Layout &amp; Free Space">
++					<actions>
++						<action function="set">tw_back=lpmeta_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/lpmeta info &amp;&amp; echo '' &amp;&amp; /system/bin/lpmeta free</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_action_text1=Reading super metadata...</action>
++						<action function="set">tw_complete_text1=Super Info Complete</action>
++						<action function="page">action_page</action>
++					</actions>
++				</listitem>
++				<listitem name="Grow System by +512 MiB">
++					<actions>
++						<action function="set">tw_back=lpmeta_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/lpmeta grow-by system 512</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Grow System by +512 MiB?</action>
++						<action function="set">tw_text2=Reboot recovery afterwards to remap dm</action>
++						<action function="set">tw_action_text1=Growing system partition...</action>
++						<action function="set">tw_complete_text1=System Grown (+512 MiB)</action>
++						<action function="set">tw_slider_text=Swipe to Grow System</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++				<listitem name="Grow System to Max Free Space">
++					<actions>
++						<action function="set">tw_back=lpmeta_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/lpmeta grow-max system</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Grow System to Max Free Gap?</action>
++						<action function="set">tw_text2=Reboot recovery afterwards to remap dm</action>
++						<action function="set">tw_action_text1=Growing system partition...</action>
++						<action function="set">tw_complete_text1=System Grown to Max</action>
++						<action function="set">tw_slider_text=Swipe to Grow System</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++				<listitem name="Delete Product (Free Space for GSI)">
++					<actions>
++						<action function="set">tw_back=lpmeta_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/lpmeta delete product</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Delete Product Extents in Super?</action>
++						<action function="set">tw_text2=Frees product space on active slot</action>
++						<action function="set">tw_action_text1=Removing product extents...</action>
++						<action function="set">tw_complete_text1=Product Deleted</action>
++						<action function="set">tw_slider_text=Swipe to Delete Product</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++				<listitem name="Resize System Filesystem (after reboot)">
++					<actions>
++						<action function="set">tw_back=lpmeta_menu</action>
++						<action function="set">tw_action=cmd</action>
++						<action function="set">tw_action_param=/system/bin/lpmeta fs system</action>
++						<action function="set">tw_has_action2=0</action>
++						<action function="set">tw_text1=Resize System Ext4 Filesystem?</action>
++						<action function="set">tw_text2=Run after rebooting recovery post-grow</action>
++						<action function="set">tw_action_text1=Checking &amp; resizing system...</action>
++						<action function="set">tw_complete_text1=System Filesystem Resized</action>
++						<action function="set">tw_slider_text=Swipe to Resize System</action>
++						<action function="page">confirm_action</action>
++					</actions>
++				</listitem>
++			</listbox>
++
++			<text style="text_m_accent">
++				<placement x="%center_x%" y="%row17_y%" placement="5"/>
++				<text>Reboot recovery after grow/delete to remap dm</text>
++			</text>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="page">advanced</action>
++			</action>
++		</page>
++
++		<page name="partial_pick_src">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>Flash Partial Partitions</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>Select payload.bin, .zip, .tgz or image (%tw_storage_display_name%)</text>
++			</text>
++
++			<template name="sort_options"/>
++
++			<fileselector>
++				<placement x="%indent%" y="%row3_y%" w="%content_width%" h="%fileselector_install_height%"/>
++				<text>%tw_zip_location%</text>
++				<filter folders="1" files="1"/>
++				<path name="tw_zip_location" default="/sdcard"/>
++				<data name="tw_partial_src_full"/>
++				<selection name="tw_partial_src_file"/>
++			</fileselector>
++
++			<button style="main_button_half_height">
++				<placement x="%indent%" y="%row21a_y%"/>
++				<text>{@select_storage_btn=Select Storage}</text>
++				<actions>
++					<action function="set">tw_back=partial_pick_src</action>
++					<action function="overlay">select_storage</action>
++				</actions>
++			</button>
++
++			<action>
++				<conditions>
++					<condition var1="tw_partial_src_full" op="modified"/>
++				</conditions>
++				<action function="page">partial_confirm_src</action>
++			</action>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="page">advanced</action>
++			</action>
++		</page>
++
++		<page name="partial_confirm_src">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>Flash Partial Partitions</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>Confirm source file to inspect</text>
++			</text>
++
++			<text style="text_m_accent">
++				<placement x="%center_x%" y="%row2_y%" placement="5"/>
++				<text>%tw_partial_src_file%</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%center_x%" y="%row3_y%" placement="5"/>
++				<text>%tw_partial_src_full%</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%center_x%" y="%row5_y%" placement="5"/>
++				<text>Lists available .img partitions first.</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%center_x%" y="%row6_y%" placement="5"/>
++				<text>Only the single selected .img is extracted to flash.</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%center_x%" y="%row8_y%" placement="5"/>
++				<text>{@back_cancel=Press back button to cancel.}</text>
++			</text>
++
++			<slider>
++				<text>Swipe to Inspect / Load Images</text>
++				<actions>
++					<action function="set">tw_back=partial_pick_src</action>
++					<action function="set">tw_action_text1=Inspecting %tw_partial_src_file%...</action>
++					<action function="set">tw_action_text2=Checking for payload.bin or .img files</action>
++					<action function="set">tw_complete_text1=Source Inspection Failed</action>
++					<action function="set">tw_operation_state=0</action>
++					<action function="set">tw_operation_status=0</action>
++					<action function="set">tw_partial_launched=0</action>
++					<action function="page">partial_prepare_page</action>
++				</actions>
++			</slider>
++
++			<action>
++				<touch key="back"/>
++				<actions>
++					<action function="set">tw_partial_src_full=</action>
++					<action function="page">partial_pick_src</action>
++				</actions>
++			</action>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++		</page>
++
++		<page name="partial_prepare_page">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>%tw_action_text1%</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>%tw_action_text2%</text>
++			</text>
++
++			<template name="console"/>
++			<template name="progress_bar"/>
++
++			<action>
++				<conditions>
++					<condition var1="tw_operation_state" var2="1"/>
++					<condition var1="tw_operation_status" var2="0"/>
++				</conditions>
++				<actions>
++					<action function="set">tw_operation_state=0</action>
++					<action function="set">tw_partial_img_dir=/tmp</action>
++					<action function="set">tw_partial_img_full=</action>
++					<action function="set">tw_partial_img_file=</action>
++					<action function="page">partial_pick_img</action>
++				</actions>
++			</action>
++
++			<action>
++				<conditions>
++					<condition var1="tw_operation_state" var2="1"/>
++					<condition var1="tw_operation_status" op="!=" var2="0"/>
++				</conditions>
++				<action function="page">action_complete</action>
++			</action>
++
++			<action>
++				<condition var1="tw_partial_launched" var2="0"/>
++				<actions>
++					<action function="set">tw_partial_launched=1</action>
++					<action function="cmd">/system/bin/partial-flash prepare "%tw_partial_src_full%"</action>
++				</actions>
++			</action>
++		</page>
++
++		<page name="partial_pick_img">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>Select Image to Flash</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>Source: %tw_partial_src_file%</text>
++			</text>
++
++			<action>
++				<action function="set">tw_partial_img_dir=/tmp/partial_imgs</action>
++			</action>
++
++			<template name="sort_options"/>
++
++			<fileselector>
++				<placement x="%indent%" y="%row3_y%" w="%content_width%" h="%fileselector_install_height%"/>
++				<text>%tw_partial_img_dir%</text>
++				<filter folders="0" files="1"/>
++				<path name="tw_partial_img_dir" default="/tmp/partial_imgs"/>
++				<data name="tw_partial_img_full"/>
++				<selection name="tw_partial_img_file"/>
++			</fileselector>
++
++			<button style="main_button_half_height">
++				<placement x="%indent%" y="%row21a_y%"/>
++				<text>Choose Another File</text>
++				<actions>
++					<action function="set">tw_partial_src_full=</action>
++					<action function="page">partial_pick_src</action>
++				</actions>
++			</button>
++
++			<action>
++				<conditions>
++					<condition var1="tw_partial_img_full" op="modified"/>
++				</conditions>
++				<actions>
++					<action function="set">tw_vbmeta_disable=0</action>
++					<action function="set">tw_flash_both_slots=0</action>
++					<action function="page">partial_flash_confirm</action>
++				</actions>
++			</action>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<actions>
++					<action function="set">tw_partial_src_full=</action>
++					<action function="page">partial_pick_src</action>
++				</actions>
++			</action>
++		</page>
++
++		<page name="partial_flash_confirm">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>Flash Partial Image</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>Select target partition to flash</text>
++			</text>
++
++			<text style="text_m_accent">
++				<placement x="%indent%" y="%row2_y%"/>
++				<text>Image:</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%indent%" y="%row3_y%"/>
++				<text>%tw_partial_img_file%</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%indent%" y="%row5a_y%"/>
++				<text>From: %tw_partial_src_file%</text>
++			</text>
++
++			<action>
++				<action function="set">tw_vbmeta_disable=0</action>
++			</action>
++
++			<partitionlist>
++				<placement x="%indent%" y="%row7_y%" w="%content_width%" h="%partitionlist_flashimage_height%"/>
++				<icon selected="radio_true" unselected="radio_false"/>
++				<text>{@flash_image_select=Select Partition to Flash Image:}</text>
++				<data name="tw_flash_partition"/>
++				<listtype name="flashimg"/>
++			</partitionlist>
++
++			<checkbox>
++				<conditions>
++					<condition var1="tw_flash_partition" var2="/vbmeta;"/>
++				</conditions>
++				<placement x="%indent%" y="%row17a_y%"/>
++				<text>Disable verification</text>
++				<data variable="tw_vbmeta_disable"/>
++			</checkbox>
++
++			<checkbox>
++				<conditions>
++					<condition var1="tw_flash_partition" var2="/vbmeta_system;"/>
++				</conditions>
++				<placement x="%indent%" y="%row17a_y%"/>
++				<text>Disable verification</text>
++				<data variable="tw_vbmeta_disable"/>
++			</checkbox>
++
++			<checkbox>
++				<conditions>
++					<condition var1="tw_flash_partition" var2="/vbmeta_vendor;"/>
++				</conditions>
++				<placement x="%indent%" y="%row17a_y%"/>
++				<text>Disable verification</text>
++				<data variable="tw_vbmeta_disable"/>
++			</checkbox>
++
++			<button style="checkbox">
++				<conditions>
++					<condition var1="tw_is_slot_part" op="=" var2="1"/>
++					<condition var1="tw_flash_both_slots" op="=" var2="0"/>
++					<condition var1="tw_has_boot_slots" var2="1"/>
++				</conditions>
++				<placement x="%indent%" y="%row19a_y%" textplacement="6"/>
++				<text>{@flash_ab_both_slots=Flash to both slots}</text>
++				<image resource="checkbox_false"/>
++				<action function="set">tw_flash_both_slots=1</action>
++			</button>
++
++			<button style="checkbox">
++				<conditions>
++					<condition var1="tw_is_slot_part" op="=" var2="1"/>
++					<condition var1="tw_flash_both_slots" op="=" var2="1"/>
++					<condition var1="tw_has_boot_slots" var2="1"/>
++				</conditions>
++				<placement x="%indent%" y="%row19a_y%" textplacement="6"/>
++				<text>{@flash_ab_both_slots=Flash to both slots}</text>
++				<image resource="checkbox_true"/>
++				<action function="set">tw_flash_both_slots=0</action>
++			</button>
++
++			<slider>
++				<conditions>
++					<condition var1="tw_vbmeta_disable" op="!=" var2="1"/>
++				</conditions>
++				<text>Swipe to Extract &amp; Flash Image</text>
++				<actions>
++					<action function="set">tw_back=partial_pick_img</action>
++					<action function="set">tw_action=cmd</action>
++					<action function="set">tw_action_param=/system/bin/partial-flash flash "%tw_partial_img_full%" "%tw_flash_partition%" "0" "%tw_flash_both_slots%"</action>
++					<action function="set">tw_has_action2=0</action>
++					<action function="set">tw_action_text1=Flashing %tw_partial_img_file%...</action>
++					<action function="set">tw_action_text2=Extracting single image &amp; writing partition</action>
++					<action function="set">tw_complete_text1=Partial Image Flashed</action>
++					<action function="page">action_page</action>
++					<action function="set">tw_flash_both_slots=0</action>
++				</actions>
++			</slider>
++
++			<slider>
++				<conditions>
++					<condition var1="tw_vbmeta_disable" var2="1"/>
++				</conditions>
++				<text>Swipe to Flash (Disable Verification)</text>
++				<actions>
++					<action function="set">tw_back=partial_pick_img</action>
++					<action function="set">tw_action=cmd</action>
++					<action function="set">tw_action_param=/system/bin/partial-flash flash "%tw_partial_img_full%" "%tw_flash_partition%" "1" "%tw_flash_both_slots%"</action>
++					<action function="set">tw_has_action2=0</action>
++					<action function="set">tw_action_text1=Flashing %tw_partial_img_file%...</action>
++					<action function="set">tw_action_text2=Extracting &amp; patching verification flags</action>
++					<action function="set">tw_complete_text1=VBMeta Flashed (Verity Disabled)</action>
++					<action function="page">action_page</action>
++					<action function="set">tw_vbmeta_disable=0</action>
++					<action function="set">tw_flash_both_slots=0</action>
++				</actions>
++			</slider>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<actions>
++					<action function="set">tw_partial_img_full=</action>
++					<action function="page">partial_pick_img</action>
++				</actions>
++			</action>
++		</page>
+ 	</pages>
+ </recovery>

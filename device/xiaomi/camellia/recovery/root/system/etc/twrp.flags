@@ -1,0 +1,77 @@
+#
+# Android fstab file.
+#
+#<mnt_point>			<type>		<device>						<mnt_flags and options>
+
+# Boot
+/boot				emmc		/dev/block/by-name/boot					flags=display="Boot";backup=1;flashimg=1;slotselect
+
+# Internal Storage
+/storage			f2fs		/data/media/0						flags=display="Internal Storage";backup=1;usermrf;fsflags="bind";removable
+
+# VBMeta
+/vbmeta			emmc		/dev/block/by-name/vbmeta				flags=display="VBMeta";backup=1;flashimg=1;slotselect
+/vbmeta_system		emmc		/dev/block/by-name/vbmeta_system			flags=display="VBMeta System";backup=1;flashimg=1;slotselect
+/vbmeta_vendor		emmc		/dev/block/by-name/vbmeta_vendor			flags=display="VBMeta Vendor";backup=1;flashimg=1;slotselect
+
+# Boot / DTBO
+/vendor_boot		emmc		/dev/block/by-name/vendor_boot				flags=display="Vendor Boot";backup=1;flashimg=1;slotselect
+/dtbo			emmc		/dev/block/by-name/dtbo					flags=display="DTBO";backup=1;flashimg=1;slotselect
+
+# Dynamic partitions inside super (raw images: backup / restore / install)
+/system_image		emmc		/dev/block/mapper/system			flags=display="System Image";backup=1;flashimg=1;slotselect
+/system_ext_image	emmc		/dev/block/mapper/system_ext			flags=display="System_EXT Image";backup=1;flashimg=1;slotselect
+/vendor_image		emmc		/dev/block/mapper/vendor			flags=display="Vendor Image";backup=1;flashimg=1;slotselect
+/product_image		emmc		/dev/block/mapper/product			flags=display="Product Image";backup=1;flashimg=1;slotselect
+
+# Persistent / NVRAM / Vendor Data
+/protect_f		ext4		/dev/block/by-name/protect1				flags=display="Protect_f";backup=1
+/protect_f_image	emmc		/dev/block/by-name/protect1				flags=display="Protect_f Image";backup=1;flashimg=1
+/protect_s		ext4		/dev/block/by-name/protect2				flags=display="Protect_s";backup=1
+/protect_s_image	emmc		/dev/block/by-name/protect2				flags=display="Protect_s Image";backup=1;flashimg=1
+/nvdata			ext4		/dev/block/by-name/nvdata				flags=display="Nvdata";backup=1
+/nvdata_image		emmc		/dev/block/by-name/nvdata				flags=display="Nvdata Image";backup=1;flashimg=1
+/nvcfg			ext4		/dev/block/by-name/nvcfg				flags=display="Nvcfg";backup=1
+/nvcfg_image		emmc		/dev/block/by-name/nvcfg				flags=display="Nvcfg Image";backup=1;flashimg=1
+/persist		ext4		/dev/block/by-name/persist				flags=display="Persist";backup=1
+/persist_image		emmc		/dev/block/by-name/persist				flags=display="Persist Image";backup=1;flashimg=1
+/persistbak		emmc		/dev/block/by-name/persistbak				flags=display="PersistBak";backup=1;flashimg=1
+/metadata_image		emmc		/dev/block/by-name/metadata				flags=display="Metadata Image";backup=1;flashimg=1
+/nvram			emmc		/dev/block/by-name/nvram				flags=display="NVRAM";backup=1;flashimg=1
+/proinfo		emmc		/dev/block/by-name/proinfo				flags=display="Proinfo";backup=1;flashimg=1
+/frp			emmc		/dev/block/by-name/frp					flags=display="FRP";backup=1;flashimg=1
+/expdb			emmc		/dev/block/by-name/expdb				flags=display="Expdb";backup=1;flashimg=1
+/seccfg			emmc		/dev/block/by-name/seccfg				flags=display="Seccfg";backup=1;flashimg=1
+/sec1			emmc		/dev/block/by-name/sec1				flags=display="Sec1";backup=1;flashimg=1
+/devinfo		emmc		/dev/block/by-name/devinfo				flags=display="Devinfo";backup=1;flashimg=1
+/gsort			emmc		/dev/block/by-name/gsort				flags=display="Gsort";backup=1;flashimg=1
+/ffu			emmc		/dev/block/by-name/ffu					flags=display="FFU";backup=1;flashimg=1
+/countrycode		emmc		/dev/block/by-name/countrycode				flags=display="CountryCode";backup=1;flashimg=1
+/flashinfo		emmc		/dev/block/by-name/flashinfo				flags=display="Flashinfo";backup=1;flashimg=1
+
+# Misc / Splash / OEM
+/misc			emmc		/dev/block/by-name/misc				flags=display="Misc";backup=1;flashimg=1
+/para			emmc		/dev/block/by-name/para				flags=display="Para";backup=1;flashimg=1
+/boot_para		emmc		/dev/block/by-name/boot_para				flags=display="Boot Para";backup=1;flashimg=1
+/logo			emmc		/dev/block/by-name/logo				flags=display="Logo";backup=1;flashimg=1
+/cust			emmc		/dev/block/by-name/cust				flags=display="Cust";backup=1;flashimg=1
+/rescue			emmc		/dev/block/by-name/rescue				flags=display="Rescue";backup=1;flashimg=1
+
+# Firmware / Modem (A/B slotselect where partitioned as *_a/*_b)
+/bootloader		emmc		/dev/block/by-name/lk					flags=display="Bootloader";backup=1;flashimg=1;slotselect
+/preloader		emmc		/dev/block/by-name/preloader_ufs			flags=display="Preloader";backup=1;flashimg=1;slotselect
+/md1img			emmc		/dev/block/by-name/md1img				flags=display="Modem (md1img)";backup=1;flashimg=1;slotselect
+/tee			emmc		/dev/block/by-name/tee					flags=display="TEE";backup=1;flashimg=1;slotselect
+/scp			emmc		/dev/block/by-name/scp					flags=display="SCP";backup=1;flashimg=1;slotselect
+/sspm			emmc		/dev/block/by-name/sspm				flags=display="SSPM";backup=1;flashimg=1;slotselect
+/dpm			emmc		/dev/block/by-name/dpm					flags=display="DPM";backup=1;flashimg=1;slotselect
+/mcupm			emmc		/dev/block/by-name/mcupm				flags=display="MCUPM";backup=1;flashimg=1;slotselect
+/gz			emmc		/dev/block/by-name/gz					flags=display="GZ";backup=1;flashimg=1;slotselect
+/spmfw			emmc		/dev/block/by-name/spmfw				flags=display="SPMFW";backup=1;flashimg=1;slotselect
+/pi_img			emmc		/dev/block/by-name/pi_img				flags=display="PI Image";backup=1;flashimg=1;slotselect
+/efuse			emmc		/dev/block/by-name/efuse				flags=display="Efuse";backup=1;flashimg=1
+/otp			emmc		/dev/block/by-name/otp					flags=display="OTP";backup=1;flashimg=1
+
+# External Storage
+/sdcard1			vfat		/dev/block/mmcblk0p1	/dev/block/mmcblk0		flags=display="MicroSD Card";storage;wipeingui;removable
+/usb_otg			vfat		/dev/block/sda1		/dev/block/sdd			flags=display="USB-Storage";storage;wipeingui;removable

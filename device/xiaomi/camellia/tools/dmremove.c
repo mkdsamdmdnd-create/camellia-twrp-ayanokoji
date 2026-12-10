@@ -2,6 +2,10 @@
  * /dev/device-mapper ioctl (used when dmsetup/dmctl is absent in TWRP).
  */
 #include <stdint.h>
+#ifdef __ANDROID_BUILD__
+#include <errno.h>
+#include <unistd.h>
+#endif
 
 #define AT_FDCWD (-100)
 #define O_RDWR 2
@@ -34,6 +38,7 @@ struct dm_ioctl {
     char data[7];
 };
 
+#ifndef __ANDROID_BUILD__
 static inline long sys1(long nr, long a0) {
     register long x8 __asm__("x8") = nr;
     register long x0 __asm__("x0") = a0;
@@ -59,6 +64,22 @@ static inline long sys4(long nr, long a0, long a1, long a2, long a3) {
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
     return x0;
 }
+#else
+static inline long sys1(long nr, long a0) {
+    long r = syscall(nr, a0);
+    return r < 0 ? -errno : r;
+}
+
+static inline long sys3(long nr, long a0, long a1, long a2) {
+    long r = syscall(nr, a0, a1, a2);
+    return r < 0 ? -errno : r;
+}
+
+static inline long sys4(long nr, long a0, long a1, long a2, long a3) {
+    long r = syscall(nr, a0, a1, a2, a3);
+    return r < 0 ? -errno : r;
+}
+#endif
 
 static void write_str(int fd, const char *s) {
     long n = 0;
@@ -160,6 +181,7 @@ int dm_main(long argc, char **argv) {
     return 0;
 }
 
+#ifndef __ANDROID_BUILD__
 __attribute__((naked)) void _start(void) {
     __asm__ volatile(
         "ldr x0, [sp]\n"
@@ -169,3 +191,8 @@ __attribute__((naked)) void _start(void) {
         "svc #0\n"
     );
 }
+#else
+int main(int argc, char **argv) {
+    return dm_main((long)argc, argv);
+}
+#endif

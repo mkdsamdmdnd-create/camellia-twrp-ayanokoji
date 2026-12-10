@@ -1,0 +1,100 @@
+#!/system/bin/sh
+# Reimplementation of TWRP's injecttwrp using magiskboot.
+# Invocation (as called by TWRP):
+#   injecttwrp --dump <ramdisk_out> <boot_out> --flash [bd=<backup_dir>]
+dump=""
+out=""
+flash=0
+bd=""
+i=1
+while [ "$i" -le "$#" ]; do
+  eval "a=\${$i}"
+  case "$a" in
+    --dump)
+      i=$((i+1)); eval "dump=\${$i}"
+      ;;
+    --flash) flash=1 ;;
+    bd=*) bd="${a#bd=}" ;;
+    *)
+      if [ -z "$out" ]; then out="$a"; else
+        echo "injecttwrp: unexpected arg: $a" >&2; exit 1
+      fi
+      ;;
+  esac
+  i=$((i+1))
+done
+if [ -z "$dump" ] || [ -z "$out" ]; then
+  echo "injecttwrp: usage: --dump <ramdisk_out> <boot_out> --flash [bd=dir]" >&2
+  exit 1
+fi
+
+slot="$(getprop ro.boot.slot_suffix)"
+[ -z "$slot" ] && slot=""
+bootdev="/dev/block/by-name/boot${slot}"
+[ -e "$bootdev" ] || bootdev="/dev/block/by-name/boot"
+
+work=/tmp/injecttwrp.$$
+mkdir -p "$work" || exit 1
+cd "$work" || exit 1
+trap 'rm -rf "$work"' EXIT
+
+dd if="$bootdev" of=boot.img bs=1M 2>/dev/null || { echo "injecttwrp: cannot read boot" >&2; exit 1; }
+
+if [ -n "$bd" ]; then
+  mkdir -p "$bd" 2>/dev/null
+  cp boot.img "$bd/backup_boot.img" 2>/dev/null
+fi
+
+/system/bin/magiskboot unpack boot.img >/dev/null 2>&1 || { echo "injecttwrp: unpack failed" >&2; exit 1; }
+
+# Dump the original ramdisk.
+if [ -f ramdisk.cpio ]; then
+  cp ramdisk.cpio "$dump"
+else
+  : > "$dump"
+fi
+
+# Replace with the freshly built ramdisk.
+if [ -f /tmp/currentramdisk.cpio.gz ]; then
+  gzip -dc /tmp/currentramdisk.cpio.gz > ramdisk.cpio || { echo "injecttwrp: gzip failed" >&2; exit 1; }
+elif [ -f /tmp/currentramdisk.cpio ]; then
+  cp /tmp/currentramdisk.cpio ramdisk.cpio
+else
+  echo "injecttwrp: no current ramdisk found" >&2; exit 1
+fi
+
+/system/bin/magiskboot repack boot.img "$out" >/dev/null 2>&1 || { echo "injecttwrp: repack failed" >&2; exit 1; }
+[ -f "$out" ] || out=new-boot.img
+
+if [ "$flash" = 1 ]; then
+  part_sz=$(blockdev --getsize64 "$bootdev" 2>/dev/null || echo 0)
+  out_sz=$(wc -c < "$out" | tr -d ' ')
+  if [ "$part_sz" -gt 0 ] && [ "$out_sz" -gt "$part_sz" ]; then
+    echo "injecttwrp: repacked boot ($out_sz) exceeds $bootdev ($part_sz)" >&2
+    exit 1
+  fi
+  dd if="$out" of="$bootdev" bs=4096 conv=notrunc 2>/dev/null || { echo "injecttwrp: flash failed" >&2; exit 1; }
+  sync
+  magic=$(dd if="$bootdev" bs=1 count=8 2>/dev/null)
+  if [ "$magic" != "ANDROID!" ]; then
+    echo "injecttwrp: verification failed on $bootdev" >&2
+    exit 1
+  fi
+  # Only touch the inactive slot when explicitly requested so we do not
+  # overwrite an installed OS boot image on the other slot.
+  if [ "${INJECTTWRP_BOTH_SLOTS:-0}" = 1 ]; then
+    other=""
+    case "$slot" in
+      _a) other="_b" ;;
+      _b) other="_a" ;;
+    esac
+    if [ -n "$other" ]; then
+      odev="/dev/block/by-name/boot${other}"
+      if [ -e "$odev" ]; then
+        dd if="$out" of="$odev" bs=4096 conv=notrunc 2>/dev/null
+        sync
+      fi
+    fi
+  fi
+fi
+exit 0

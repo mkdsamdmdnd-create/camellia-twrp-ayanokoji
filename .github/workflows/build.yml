@@ -1,4 +1,4 @@
-name: Build and Verify TWRP Toolkit
+name: Build and Verify TWRP (Cloud Source + Toolkit)
 
 on:
   push:
@@ -11,48 +11,57 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  tools-check:
+    name: Toolkit & Patch Verification
+    runs-on: ubuntu-22.04
+    outputs:
+      build_source: ${{ steps.filter.outputs.source_changed }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Check if full TWRP source build files changed
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            source_changed:
+              - 'device/**'
+              - 'patches/**'
+              - '.github/workflows/build.yml'
+
+      - name: Install toolkit dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang make cpio gzip
+          sudo apt-get install -y clang make cpio gzip python3
 
-      - name: Compile AArch64 static binaries
+      - name: Compile static AArch64 binaries (freestanding)
         run: make -B binaries
 
-      - name: Syntax check shell and Python scripts
+      - name: Compile-check Soong C tools (-D__ANDROID_BUILD__)
         run: |
-          for s in work/*.sh work/injecttwrp work/lpmeta; do
+          for t in dmremove dmctl payload_tool; do
+            clang -D__ANDROID_BUILD__ -O2 -Wall -Wextra -Werror \
+              -Wno-unused-parameter -Wno-unused-function \
+              -c "device/xiaomi/camellia/tools/${t}.c" -o "/tmp/${t}.o"
+          done
+
+      - name: Syntax check scripts, Python tools, and patches
+        run: |
+          for s in work/*.sh device/xiaomi/camellia/recovery/root/system/bin/*.sh \
+                   device/xiaomi/camellia/recovery/root/system/bin/injecttwrp \
+                   device/xiaomi/camellia/recovery/root/system/bin/lpmeta \
+                   device/xiaomi/camellia/recovery/root/system/bin/partdoc \
+                   device/xiaomi/camellia/recovery/root/system/bin/partial-flash; do
             if [ -f "$s" ]; then
               head -n 1 "$s" | grep -q "bash" && bash -n "$s" || sh -n "$s"
             fi
           done
           python3 -m py_compile work/repack_twrp.py work/verify_img.py work/src/build_dmremove.py work/src/build_payload_tool.py
-
-      - name: Download base TWRP.img from private release if present
-        id: base_img
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if gh release view base-image --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'TWRP.img'; then
-            gh release download base-image -p 'TWRP.img' -O TWRP.img
-            echo "has_base=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No 'base-image' release asset TWRP.img found; skipping full image repack."
-            echo "has_base=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Repack and verify TWRP-lpfix.img
-        if: steps.base_img.outputs.has_base == 'true'
-        run: |
-          make build
-          make verify
+          for p in patches/bootable_recovery/*.patch; do
+            git apply --numstat --summary "$p"
+          done
 
       - name: Upload compiled AArch64 tools
         uses: actions/upload-artifact@v4
@@ -63,9 +72,121 @@ jobs:
             work/dmctl
             work/payload_tool
 
-      - name: Upload repacked TWRP-lpfix.img
-        if: steps.base_img.outputs.has_base == 'true'
+  build-twrp-source:
+    name: Full TWRP 12.1 Source Build (camellia)
+    needs: tools-check
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.tools-check.outputs.build_source == 'true')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Maximize build space and swap on /twrp-build
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 4096
+          swap-size-mb: 8192
+          build-mount-path: '/twrp-build'
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Prepare build directory & check system resources
+        run: |
+          sudo mkdir -p /twrp-build
+          sudo chown -R "$(id -u):$(id -g)" /twrp-build
+          df -h
+          free -h
+          nproc
+
+      - name: Install AOSP / TWRP build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
+            libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush \
+            rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
+            python3 python-is-python3 libc6-dev-i386 cpio
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+
+      - name: Sync minimal-manifest-twrp (twrp-12.1)
+        working-directory: /twrp-build
+        run: |
+          git config --global user.name "Ayanokoji"
+          git config --global user.email "ayanokoji@users.noreply.github.com"
+          git config --global color.ui false
+          yes | repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-12.1
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j$(nproc)
+          df -h /twrp-build
+
+      - name: Overlay device/xiaomi/camellia and apply bootable/recovery source patches
+        working-directory: /twrp-build
+        run: |
+          rm -rf device/xiaomi/camellia
+          mkdir -p device/xiaomi
+          cp -a "${GITHUB_WORKSPACE}/device/xiaomi/camellia" device/xiaomi/camellia
+          for p in "${GITHUB_WORKSPACE}"/patches/bootable_recovery/*.patch; do
+            echo "Applying $p"
+            git -C bootable/recovery apply --index "$p"
+          done
+          git -C bootable/recovery diff --stat HEAD
+          grep TW_MAIN_VERSION_STR bootable/recovery/variables.h
+
+      - name: Build TWRP bootimage for camellia
+        working-directory: /twrp-build
+        run: |
+          set -o pipefail
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          source build/envsetup.sh
+          lunch twrp_camellia-eng
+          mka bootimage -j$(nproc)
+          df -h /twrp-build
+
+      - name: Package & verify compiled boot.img
+        run: |
+          IMG="/twrp-build/out/target/product/camellia/boot.img"
+          ls -lh "$IMG"
+          cp "$IMG" "${GITHUB_WORKSPACE}/TWRP-3.8.0-Ayanokoji-camellia-boot.img"
+          cd "${GITHUB_WORKSPACE}"
+          md5sum TWRP-3.8.0-Ayanokoji-camellia-boot.img
+          sha256sum TWRP-3.8.0-Ayanokoji-camellia-boot.img
+          python3 - << 'PY'
+          import gzip, struct, subprocess
+          from pathlib import Path
+
+          raw = Path('TWRP-3.8.0-Ayanokoji-camellia-boot.img').read_bytes()
+          assert raw[:8] == b'ANDROID!', 'Bad boot magic'
+          ksize, _, rsize, _, ssize, _, _, psize, hver, _ = struct.unpack_from('<10I', raw, 8)
+          print(f'boot.img header_version={hver} pagesize={psize} kernel={ksize} ramdisk={rsize}')
+          assert hver == 2
+          roff = psize + ((ksize + psize - 1) // psize) * psize
+          ram = raw[roff:roff + rsize]
+          cpio = gzip.decompress(ram) if ram[:2] == b'\x1f\x8b' else subprocess.check_output(['lz4', '-dc'], input=ram)
+          for marker in (
+              b'system/bin/recovery',
+              b'system/bin/partdoc',
+              b'system/bin/partial-flash',
+              b'system/bin/lpmeta',
+              b'system/bin/dmctl',
+              b'system/bin/dmremove',
+              b'system/bin/payload_tool',
+              b'system/etc/twrp.flags',
+          ):
+              assert marker in cpio, f'Missing in compiled ramdisk: {marker}'
+          print('All custom camellia binaries and configs verified inside compiled boot.img!')
+          PY
+
+      - name: Upload compiled TWRP boot.img
         uses: actions/upload-artifact@v4
         with:
-          name: twrp-lpfix-img
-          path: TWRP-lpfix.img
+          name: twrp-camellia-source-boot-img
+          retention-days: 30
+          path: TWRP-3.8.0-Ayanokoji-camellia-boot.img

@@ -18,13 +18,13 @@ help:
 
 binaries: $(ELFS)
 
-work/dmremove: work/src/dmremove.c work/src/build_dmremove.py
+work/dmremove: device/xiaomi/camellia/tools/dmremove.c work/src/build_dmremove.py
 	$(PYTHON) work/src/build_dmremove.py --src $< --out $@
 
-work/dmctl: work/src/dmctl.c work/src/build_dmremove.py
+work/dmctl: device/xiaomi/camellia/tools/dmctl.c work/src/build_dmremove.py
 	$(PYTHON) work/src/build_dmremove.py --src $< --out $@
 
-work/payload_tool: work/src/payload_tool.c work/src/build_payload_tool.py
+work/payload_tool: device/xiaomi/camellia/tools/payload_tool.c work/src/build_payload_tool.py
 	$(PYTHON) work/src/build_payload_tool.py $< $@
 
 build: binaries

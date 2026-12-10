@@ -15,6 +15,11 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifdef __ANDROID_BUILD__
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+#endif
 
 /* ---------------- Syscall / freestanding primitives ---------------- */
 
@@ -41,6 +46,7 @@
 #define MAP_PRIVATE   2
 #define MAP_ANONYMOUS 0x20
 
+#ifndef __ANDROID_BUILD__
 static inline int64_t sc6(int64_t n, int64_t a0, int64_t a1, int64_t a2,
                           int64_t a3, int64_t a4, int64_t a5) {
     register int64_t x8 __asm__("x8") = n;
@@ -56,6 +62,13 @@ static inline int64_t sc6(int64_t n, int64_t a0, int64_t a1, int64_t a2,
                      : "memory");
     return x0;
 }
+#else
+static inline int64_t sc6(int64_t n, int64_t a0, int64_t a1, int64_t a2,
+                          int64_t a3, int64_t a4, int64_t a5) {
+    long r = syscall(n, a0, a1, a2, a3, a4, a5);
+    return r < 0 ? (int64_t)(-errno) : (int64_t)r;
+}
+#endif
 
 static inline int sys_open(const char *p, int fl, int mode) {
     return (int)sc6(SYS_openat, AT_FDCWD, (int64_t)p, fl, mode, 0, 0);
@@ -85,10 +98,15 @@ static inline void sys_munmap(void *p, size_t len) {
     if (p && len) sc6(SYS_munmap, (int64_t)p, (int64_t)len, 0, 0, 0, 0);
 }
 __attribute__((noreturn)) static inline void sys_exit(int code) {
+#ifdef __ANDROID_BUILD__
+    _exit(code);
+#else
     sc6(SYS_exit, code, 0, 0, 0, 0, 0);
     __builtin_unreachable();
+#endif
 }
 
+#ifndef __ANDROID_BUILD__
 void *memset(void *dst, int v, size_t n) {
     volatile uint8_t *d = (volatile uint8_t *)dst;
     uint8_t c = (uint8_t)v;
@@ -121,6 +139,7 @@ int memcmp(const void *a, const void *b, size_t n) {
     }
     return 0;
 }
+#endif
 
 static size_t xstrlen(const char *s) {
     size_t n = 0;
@@ -1508,6 +1527,7 @@ int main(int argc, char **argv) {
     return 1;
 }
 
+#ifndef __ANDROID_BUILD__
 __attribute__((naked)) void _start(void) {
     __asm__ volatile(
         "ldr x0, [sp]\n"
@@ -1518,3 +1538,4 @@ __attribute__((naked)) void _start(void) {
         "svc #0\n"
     );
 }
+#endif

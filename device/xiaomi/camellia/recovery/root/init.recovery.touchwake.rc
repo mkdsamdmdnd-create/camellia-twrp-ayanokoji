@@ -1,0 +1,26 @@
+# NVT/FTS touchscreen wake fix (enhanced)
+# At recovery boot the fb_notifier never fires on its own, so the touchscreen
+# driver stays in wakeup-gesture mode and never emits normal touch events to userspace.
+# Toggling /sys/class/graphics/fb0/blank fires the SCREEN-ON notifier, which
+# calls nvt_ts_resume / fts_ts_resume and switches the driver to normal touch reporting.
+#
+# nvt_touch_wake_watch keeps watching backlight wakes so touch continues working
+# after screen timeout / power-button blanking as well.
+
+service nvt_touch_wake /system/bin/sh -c "for i in 1 2 3 4 5; do [ -e /sys/class/graphics/fb0/blank ] && break; sleep 0.2; done; echo 4 > /sys/class/graphics/fb0/blank; sleep 0.8; echo 0 > /sys/class/graphics/fb0/blank; log -t nvt_touch_wake 'boot toggle fired'"
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
+
+service nvt_touch_wake_watch /system/bin/sh /system/bin/nvt_touch_wake_watch.sh
+    user root
+    group root
+    disabled
+    seclabel u:r:recovery:s0
+
+on boot
+    chmod 0755 /system/bin/nvt_touch_wake_watch.sh
+    start nvt_touch_wake
+    start nvt_touch_wake_watch
