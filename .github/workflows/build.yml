@@ -83,17 +83,64 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Free up preinstalled runner space & show disk layout
+        timeout-minutes: 10
+        run: |
+          echo "=== Before cleanup ==="
+          df -h
+          lsblk
+          sudo docker system prune -af --volumes || true
+          sudo systemctl stop docker docker.socket containerd || true
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            /usr/local/share/boost \
+            /usr/local/julia* \
+            /usr/local/lib/node_modules \
+            /usr/share/swift \
+            /opt/google \
+            /opt/microsoft \
+            /opt/az \
+            /var/lib/docker \
+            /var/cache/apt/archives/*.deb || true
+          echo "=== After cleanup ==="
+          df -h
+
+      - name: Install AOSP / TWRP build dependencies
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            bc bison build-essential ccache cpio curl flex g++-multilib gcc-multilib \
+            git gnupg gperf libc6-dev-i386 lib32z1-dev libelf-dev liblz4-tool \
+            libncurses5 libncurses5-dev libssl-dev libxml2 libxml2-utils lz4 lzop \
+            python3 python-is-python3 rsync schedtool squashfs-tools unzip \
+            xsltproc zip zlib1g-dev < /dev/null
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+
       - name: Maximize build space and swap on /twrp-build
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 4096
-          swap-size-mb: 8192
+          root-reserve-mb: 6144
+          swap-size-mb: 6144
           build-mount-path: '/twrp-build'
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
+          remove-dotnet: 'false'
+          remove-android: 'false'
+          remove-haskell: 'false'
+          remove-codeql: 'false'
+          remove-docker-images: 'false'
 
       - name: Prepare build directory & check system resources
         run: |
@@ -103,20 +150,8 @@ jobs:
           free -h
           nproc
 
-      - name: Install AOSP / TWRP build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-            git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
-            lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
-            libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush \
-            rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
-            python3 python-is-python3 libc6-dev-i386 cpio
-          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
-          sudo chmod +x /usr/local/bin/repo
-
       - name: Sync minimal-manifest-twrp (twrp-12.1)
+        timeout-minutes: 30
         working-directory: /twrp-build
         run: |
           git config --global user.name "Ayanokoji"
@@ -126,7 +161,7 @@ jobs:
           repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j$(nproc)
           df -h /twrp-build
 
-      - name: Overlay device/xiaomi/camellia and apply bootable/recovery source patches
+      - name: Overlay device/xiaomi/camellia, apply patches, and prune .repo
         working-directory: /twrp-build
         run: |
           rm -rf device/xiaomi/camellia
@@ -138,8 +173,11 @@ jobs:
           done
           git -C bootable/recovery diff --stat HEAD
           grep TW_MAIN_VERSION_STR bootable/recovery/variables.h
+          rm -rf /twrp-build/.repo
+          df -h /twrp-build
 
       - name: Build TWRP bootimage for camellia
+        timeout-minutes: 90
         working-directory: /twrp-build
         run: |
           set -o pipefail
