@@ -28,6 +28,8 @@ ROOT="${PD_ROOT:-}"
 BYNAME="$ROOT/dev/block/by-name"
 MAPPER="$ROOT/dev/block/mapper"
 LOG="${PD_LOG:-$ROOT/tmp/partdoc.log}"
+DMCTL_BIN="${DMCTL_BIN:-$(command -v partdmctl || command -v dmctl || true)}"
+run_dmctl() { [ -n "$DMCTL_BIN" ] || return 127; "$DMCTL_BIN" "$@"; }
 mkdir -p "$(dirname "$LOG")" "$ROOT/tmp/partdoc" 2>/dev/null || true
 
 log()  { printf '%s\n' "$*" | tee -a "$LOG"; }
@@ -290,7 +292,7 @@ ensure_dm_mapped() {   # <name_with_slot> [ro|rw]
         *_a) sfx="_a"; slot=0 ;;
     esac
     if [ -e "$MAPPER/$pname" ] && [ -e "$(readlink -f "$MAPPER/$pname" 2>/dev/null || echo /nope)" ]; then
-        if [ -z "$ROOT" ] && command -v dmctl >/dev/null 2>&1; then
+        if [ -z "$ROOT" ] && [ -n "$DMCTL_BIN" ]; then
             # Check if existing DM device size matches metadata size
             local want_sec=0 cur_bytes=0
             extents=$(LP_SLOT="$slot" run_lpmeta dm-args "$pname" 2>/dev/null) || return 1
@@ -316,11 +318,11 @@ ensure_dm_mapped() {   # <name_with_slot> [ro|rw]
             return 0
         fi
     fi
-    command -v dmctl >/dev/null 2>&1 || return 1
+    [ -n "$DMCTL_BIN" ] || return 1
     [ -z "$ROOT" ] || return 1
     extents=$(LP_SLOT="$slot" run_lpmeta dm-args "$pname" 2>/dev/null) || return 1
     # shellcheck disable=SC2086
-    dmctl map "$pname" "$mode" $extents 2>/dev/null || return 1
+    run_dmctl map "$pname" "$mode" $extents 2>/dev/null || return 1
     return 0
 }
 
@@ -638,8 +640,8 @@ audit_partitions() {
                 printf '  %-14s [%-7s] EMPTY (0 extents in super)\n' "$RES_LABEL" "-" | tee -a "$LOG"
                 continue
             fi
-            if [ -z "$ROOT" ] && command -v dmctl >/dev/null 2>&1; then
-                if dmctl map "$RES_LABEL" ro $extents >/dev/null 2>&1; then
+            if [ -z "$ROOT" ] && [ -n "$DMCTL_BIN" ]; then
+                if run_dmctl map "$RES_LABEL" ro $extents >/dev/null 2>&1; then
                     probe_dev "$MAPPER/$RES_LABEL"
                     printf '  %-14s [%-14s] %-28s %s (mapped ro)\n' "$RES_LABEL" "$PRB_FS" "$PRB_STATE" "$PRB_DETAIL" | tee -a "$LOG"
                     continue
@@ -714,7 +716,7 @@ repair_ext4() {   # <dev> <label> <safe|deep|rebuild> <class>
             local need_mib=$(( (PRB_FS_BLOCKS * PRB_BSIZE + 1048575) / 1048576 ))
             info "attempting lpmeta grow $label -> ${need_mib}MiB + live dmctl remap"
             if run_lpmeta grow "$label" "$need_mib" >/dev/null 2>&1; then
-                dmctl remove "$label" >/dev/null 2>&1 || true
+                run_dmctl remove "$label" >/dev/null 2>&1 || true
                 ensure_dm_mapped "$label" rw >/dev/null || true
                 probe_dev "$dev"
             else
@@ -1156,13 +1158,13 @@ cmd_mount_slot() {
 }
 
 dm_open_count() {   # <name>: prints open count or 0
-    command -v dmctl >/dev/null 2>&1 || { echo 0; return; }
-    dmctl list 2>/dev/null | awk -v n="$1" '$2==n {for(i=1;i<=NF;i++) if($i ~ /^open=/){sub(/^open=/,"",$i); print $i; exit}}'
+    [ -n "$DMCTL_BIN" ] || { echo 0; return; }
+    run_dmctl list 2>/dev/null | awk -v n="$1" '$2==n {for(i=1;i<=NF;i++) if($i ~ /^open=/){sub(/^open=/,"",$i); print $i; exit}}'
 }
 
 cmd_sync_slot_dm() {
     local mode=${1:-auto} act oth act_slot oth_slot base aname oname extents oext mp
-    [ -z "$ROOT" ] && command -v dmctl >/dev/null 2>&1 || return 0
+    [ -z "$ROOT" ] && [ -n "$DMCTL_BIN" ] || return 0
     [ -e "$BYNAME/super" ] || return 0
     act=$(slot_suffix_active)
     oth=$(slot_suffix_other)
@@ -1177,7 +1179,7 @@ cmd_sync_slot_dm() {
             mp_is_mounted "$mp" && umount "$mp" 2>/dev/null || true
             extents=$(LP_SLOT="$act_slot" run_lpmeta dm-args "$aname" 2>/dev/null || true)
             [ -n "$extents" ] || continue
-            dmctl map "$aname" rw $extents >/dev/null 2>&1 && info "RESTORE $aname -> slot $act (rw)" || warn "could not restore $aname"
+            run_dmctl map "$aname" rw $extents >/dev/null 2>&1 && info "RESTORE $aname -> slot $act (rw)" || warn "could not restore $aname"
         done
         return 0
     fi
@@ -1196,10 +1198,10 @@ cmd_sync_slot_dm() {
         oext=$(LP_SLOT="$oth_slot" run_lpmeta dm-args "$oname" 2>/dev/null || true)
         [ -n "$oext" ] || continue
         local pdev="pd_probe_${base}"
-        dmctl remove "$pdev" >/dev/null 2>&1 || true
-        if dmctl map "$pdev" ro $oext >/dev/null 2>&1; then
+        run_dmctl remove "$pdev" >/dev/null 2>&1 || true
+        if run_dmctl map "$pdev" ro $oext >/dev/null 2>&1; then
             probe_dev "$MAPPER/$pdev" fast
-            dmctl remove "$pdev" >/dev/null 2>&1 || true
+            run_dmctl remove "$pdev" >/dev/null 2>&1 || true
             case "$PRB_STATE" in
                 HEALTHY|SHARED_BLOCKS_RO|ERRORS_DETECTED|DIRTY_OR_CORRUPT_JOURNAL|FS_ERRORS)
                     local w=0
@@ -1207,7 +1209,7 @@ cmd_sync_slot_dm() {
                         sleep 0.5
                         w=$((w + 1))
                     done
-                    if dmctl map "$aname" ro $oext >/dev/null 2>&1; then
+                    if run_dmctl map "$aname" ro $oext >/dev/null 2>&1; then
                         ln -snf "$MAPPER/$aname" "$MAPPER/$base" 2>/dev/null || true
                         log "BRIDGE $aname ($act broken) -> $oname (ro)"
                     fi ;;

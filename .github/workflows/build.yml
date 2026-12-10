@@ -213,7 +213,7 @@ jobs:
               b'system/bin/partdoc',
               b'system/bin/partial-flash',
               b'system/bin/lpmeta',
-              b'system/bin/dmctl',
+              b'system/bin/partdmctl',
               b'system/bin/dmremove',
               b'system/bin/payload_tool',
               b'system/etc/twrp.flags',

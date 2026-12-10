@@ -45,7 +45,7 @@ PRODUCT_PACKAGES += \
 
 # Custom camellia recovery tools
 PRODUCT_PACKAGES += \
-    dmctl \
+    partdmctl \
     dmremove \
     payload_tool
 
