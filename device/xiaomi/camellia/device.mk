@@ -49,7 +49,10 @@ PRODUCT_PACKAGES += \
     dmremove \
     payload_tool
 
-# Encryption
+# Encryption / resetprop recovery library
+PRODUCT_PACKAGES += \
+    libresetprop.recovery
+
 PRODUCT_PROPERTY_OVERRIDES += \
     ro.crypto.volume.filenames_mode=aes-256-cts \
     ro.hardware.gatekeeper=beanpod

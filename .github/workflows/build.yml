@@ -144,11 +144,19 @@ jobs:
 
       - name: Prepare build directory & check system resources
         run: |
-          sudo mkdir -p /twrp-build
+          sudo mkdir -p /twrp-build/.ccache
           sudo chown -R "$(id -u):$(id -g)" /twrp-build
           df -h
           free -h
           nproc
+
+      - name: Restore ccache for faster C/C++ rebuilds
+        uses: actions/cache@v4
+        with:
+          path: /twrp-build/.ccache
+          key: twrp-12.1-ccache-${{ github.sha }}
+          restore-keys: |
+            twrp-12.1-ccache-
 
       - name: Sync minimal-manifest-twrp (twrp-12.1)
         timeout-minutes: 30
@@ -183,9 +191,16 @@ jobs:
           set -o pipefail
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export CCACHE_DIR=/twrp-build/.ccache
+          export CCACHE_COMPRESS=1
+          ccache -M 6G
+          ccache -z
           source build/envsetup.sh
           lunch twrp_camellia-eng
           mka bootimage -j$(nproc)
+          ccache -s
           df -h /twrp-build
 
       - name: Package & verify compiled boot.img
@@ -210,6 +225,8 @@ jobs:
           cpio = gzip.decompress(ram) if ram[:2] == b'\x1f\x8b' else subprocess.check_output(['lz4', '-dc'], input=ram)
           for marker in (
               b'system/bin/recovery',
+              b'system/lib64/libresetprop.so',
+              b'system/bin/resetprop',
               b'system/bin/partdoc',
               b'system/bin/partial-flash',
               b'system/bin/lpmeta',
@@ -219,7 +236,29 @@ jobs:
               b'system/etc/twrp.flags',
           ):
               assert marker in cpio, f'Missing in compiled ramdisk: {marker}'
-          print('All custom camellia binaries and configs verified inside compiled boot.img!')
+
+          import tempfile
+          with tempfile.TemporaryDirectory() as td:
+              subprocess.run(['cpio', '-idm', '--quiet'], cwd=td, input=cpio, check=True)
+              root = Path(td)
+              avail = set()
+              for base in (root / 'system/lib64', root / 'vendor/lib64'):
+                  if base.exists():
+                      for f in base.rglob('*.so*'):
+                          avail.add(f.name)
+              missing_deps = {}
+              for p in sorted(root.rglob('*')):
+                  if p.is_symlink() or not p.is_file() or 'vendor/thh/ta/' in p.as_posix():
+                      continue
+                  if p.open('rb').read(4) != b'\x7fELF':
+                      continue
+                  out = subprocess.check_output(['readelf', '-d', str(p)], text=True, stderr=subprocess.DEVNULL)
+                  need = [l.split('[')[1].split(']')[0] for l in out.splitlines() if '(NEEDED)' in l]
+                  miss = [n for n in need if n not in avail]
+                  if miss:
+                      missing_deps[str(p.relative_to(root))] = miss
+              assert not missing_deps, f'Unresolved ELF DT_NEEDED deps: {missing_deps}'
+          print('All custom camellia binaries, configs, and ELF DT_NEEDED deps verified inside compiled boot.img!')
           PY
 
       - name: Upload compiled TWRP boot.img
