@@ -1117,9 +1117,19 @@ RECOVERY_PROBE_PATCHES = (
 )
 
 
+def patch_version_string(blob, label):
+    """Bump hardcoded TWRP version string from 3.7_12-Ayanokoji to 3.8.0-Ayanokoji."""
+    old_v = b"3.7_12-Ayanokoji\x00"
+    new_v = b"3.8.0-Ayanokoji\x00\x00"
+    assert len(old_v) == len(new_v)
+    if blob.count(old_v) != 1:
+        sys.exit(f"{label}: expected 1 occurrence of {old_v!r}, got {blob.count(old_v)}")
+    return blob.replace(old_v, new_v, 1)
+
+
 def patch_recovery_binary(rec_bytes):
-    """Clear Display_Error on TWRP background mount/size probes."""
-    buf = bytearray(rec_bytes)
+    """Clear Display_Error on TWRP background mount/size probes and bump version."""
+    buf = bytearray(patch_version_string(rec_bytes, "system/bin/recovery"))
     for off, prev2, prev1, old_insn, new_insn, label in RECOVERY_PROBE_PATCHES:
         got_p2, got_p1, got_old = struct.unpack_from("<III", buf, off - 8)
         if (got_p2, got_p1, got_old) != (prev2, prev1, old_insn):
@@ -1239,14 +1249,20 @@ def main():
     if not vbflash.startswith(b"#!"):
         sys.exit("vbmeta-flash.sh is missing its shebang")
 
-    # ---- silence noisy background mount-probe errors in system/bin/recovery ----
+    # ---- silence noisy background mount-probe errors & bump version ----
     rec_raw = None
+    twrp_raw = None
     for name, start, doff, end, hdr, filesz in entries:
         if name == "system/bin/recovery":
             rec_raw = cpio[doff:doff + filesz]
+        elif name == "system/bin/twrp":
+            twrp_raw = cpio[doff:doff + filesz]
     if rec_raw is None:
         sys.exit("system/bin/recovery not found")
+    if twrp_raw is None:
+        sys.exit("system/bin/twrp not found")
     rec_patched = patch_recovery_binary(rec_raw)
+    twrp_patched = patch_version_string(twrp_raw, "system/bin/twrp")
 
     # ---- build final content map (for checksum regeneration) ----
     content = {}
@@ -1259,6 +1275,8 @@ def main():
             data = usb_rc
         elif name == "system/bin/recovery":
             data = rec_patched
+        elif name == "system/bin/twrp":
+            data = twrp_patched
         elif with_lpfix and name == "init.recovery.service.rc":
             data = rc_new
         content[name] = data
@@ -1360,8 +1378,8 @@ def main():
             out += cpio[start:end]
             continue
         if name in ("system/etc/twrp.flags", "init.recovery.usb.rc",
-                    "system/bin/recovery", "ramdisk-files.txt",
-                    "ramdisk-files.sha256sum", PORTRAIT):
+                    "system/bin/recovery", "system/bin/twrp",
+                    "ramdisk-files.txt", "ramdisk-files.sha256sum", PORTRAIT):
             out += render(name, hdr, content[name])
             replaced.add(name)
             continue

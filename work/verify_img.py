@@ -23,6 +23,7 @@ EXPECT_CHANGED = {
     "init.recovery.service.rc",
     "init.recovery.usb.rc",
     "system/bin/recovery",
+    "system/bin/twrp",
     "twres/portrait.xml",
 }
 EXPECT_ADDED = {"system/bin/lpfix.sh", "system/bin/injecttwrp",
@@ -364,6 +365,10 @@ rec_patches = (
 for off, want, label in rec_patches:
     got = struct.unpack_from("<I", rec, off)[0]
     check(got == want, f"recovery binary silences {label} (0x{off:x}={got:#x})")
+check(b"3.8.0-Ayanokoji\x00" in rec and b"3.7_12-Ayanokoji" not in rec,
+      "recovery binary displays version 3.8.0-Ayanokoji")
+check(b"3.8.0-Ayanokoji\x00" in content["system/bin/twrp"] and b"3.7_12-Ayanokoji" not in content["system/bin/twrp"],
+      "twrp CLI binary displays version 3.8.0-Ayanokoji")
 
 print("\nRESULT:", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)
