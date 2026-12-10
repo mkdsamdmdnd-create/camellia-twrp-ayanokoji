@@ -134,7 +134,7 @@ jobs:
         uses: easimon/maximize-build-space@master
         with:
           root-reserve-mb: 6144
-          swap-size-mb: 4096
+          swap-size-mb: 8192
           build-mount-path: '/twrp-build'
           remove-dotnet: 'false'
           remove-android: 'false'
@@ -144,19 +144,11 @@ jobs:
 
       - name: Prepare build directory & check system resources
         run: |
-          sudo mkdir -p /twrp-build/.ccache
+          sudo mkdir -p /twrp-build
           sudo chown -R "$(id -u):$(id -g)" /twrp-build
           df -h
           free -h
           nproc
-
-      - name: Restore ccache for faster C/C++ rebuilds
-        uses: actions/cache@v4
-        with:
-          path: /twrp-build/.ccache
-          key: twrp-12.1-ccache-${{ github.sha }}
-          restore-keys: |
-            twrp-12.1-ccache-
 
       - name: Sync minimal-manifest-twrp (twrp-12.1)
         timeout-minutes: 30
@@ -191,16 +183,9 @@ jobs:
           set -o pipefail
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
-          export USE_CCACHE=1
-          export CCACHE_EXEC=/usr/bin/ccache
-          export CCACHE_DIR=/twrp-build/.ccache
-          export CCACHE_COMPRESS=1
-          ccache -M 6G
-          ccache -z
           source build/envsetup.sh
           lunch twrp_camellia-eng
           mka bootimage -j$(nproc)
-          ccache -s
           df -h /twrp-build
 
       - name: Package & verify compiled boot.img
