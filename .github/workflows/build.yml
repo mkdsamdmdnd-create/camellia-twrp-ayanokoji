@@ -1,0 +1,71 @@
+name: Build and Verify TWRP Toolkit
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make cpio gzip
+
+      - name: Compile AArch64 static binaries
+        run: make -B binaries
+
+      - name: Syntax check shell and Python scripts
+        run: |
+          for s in work/*.sh work/injecttwrp work/lpmeta; do
+            if [ -f "$s" ]; then
+              head -n 1 "$s" | grep -q "bash" && bash -n "$s" || sh -n "$s"
+            fi
+          done
+          python3 -m py_compile work/repack_twrp.py work/verify_img.py work/src/build_dmremove.py work/src/build_payload_tool.py
+
+      - name: Download base TWRP.img from private release if present
+        id: base_img
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view base-image --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'TWRP.img'; then
+            gh release download base-image -p 'TWRP.img' -O TWRP.img
+            echo "has_base=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No 'base-image' release asset TWRP.img found; skipping full image repack."
+            echo "has_base=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Repack and verify TWRP-lpfix.img
+        if: steps.base_img.outputs.has_base == 'true'
+        run: |
+          make build
+          make verify
+
+      - name: Upload compiled AArch64 tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-tools
+          path: |
+            work/dmremove
+            work/dmctl
+            work/payload_tool
+
+      - name: Upload repacked TWRP-lpfix.img
+        if: steps.base_img.outputs.has_base == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-lpfix-img
+          path: TWRP-lpfix.img
