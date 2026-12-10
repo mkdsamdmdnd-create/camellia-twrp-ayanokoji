@@ -1,0 +1,33 @@
+# Binary images, ROM zips, and backups
+*.img
+*.img.bak
+*.bin
+*.zip
+*.tgz
+*.tar.gz
+*.apk
+*.log
+
+# Compiled objects and AArch64 ELF binaries (built via Makefile)
+*.o
+*.pyc
+__pycache__/
+work/dmctl
+work/dmremove
+work/payload_tool
+
+# Extracted ramdisk / scratch / test artifacts
+.freebuff/
+work/_twrp_extract/
+work/twrp_new/
+work/ue/
+work/scan_zip/
+work/scan_zip2/
+work/verify_result.txt
+work/ota/*.pb
+work/ota/payload_properties.txt
+
+# Windows WSL Zone.Identifier metadata & OS junk
+*:Zone.Identifier
+.DS_Store
+Thumbs.db

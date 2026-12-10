@@ -1,0 +1,1520 @@
+/*
+ * payload_tool.c - Freestanding static AArch64 OTA payload.bin inspector & single-partition extractor.
+ *
+ * Usage:
+ *   payload_tool list <payload.bin>
+ *   payload_tool extract <payload.bin> <partition> <out.img>
+ *
+ * Supports CrAU v2 manifests and InstallOperation types:
+ *   0 = REPLACE (raw)
+ *   1 = REPLACE_BZ (bzip2)
+ *   6 = ZERO
+ *   8 = REPLACE_XZ (.xz / LZMA2 + optional CRC32/CRC64/SHA256 block check)
+ * Verifies per-op data_sha256_hash and final new_partition_info.hash when present.
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* ---------------- Syscall / freestanding primitives ---------------- */
+
+#define SYS_ftruncate 46
+#define SYS_openat    56
+#define SYS_close     57
+#define SYS_lseek     62
+#define SYS_read      63
+#define SYS_write     64
+#define SYS_exit      93
+#define SYS_munmap    215
+#define SYS_mmap      222
+
+#define AT_FDCWD   (-100)
+#define O_RDONLY   0
+#define O_RDWR     2
+#define O_CREAT    0100
+#define O_TRUNC    01000
+#define SEEK_SET   0
+#define SEEK_END   2
+
+#define PROT_READ     1
+#define PROT_WRITE    2
+#define MAP_PRIVATE   2
+#define MAP_ANONYMOUS 0x20
+
+static inline int64_t sc6(int64_t n, int64_t a0, int64_t a1, int64_t a2,
+                          int64_t a3, int64_t a4, int64_t a5) {
+    register int64_t x8 __asm__("x8") = n;
+    register int64_t x0 __asm__("x0") = a0;
+    register int64_t x1 __asm__("x1") = a1;
+    register int64_t x2 __asm__("x2") = a2;
+    register int64_t x3 __asm__("x3") = a3;
+    register int64_t x4 __asm__("x4") = a4;
+    register int64_t x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory");
+    return x0;
+}
+
+static inline int sys_open(const char *p, int fl, int mode) {
+    return (int)sc6(SYS_openat, AT_FDCWD, (int64_t)p, fl, mode, 0, 0);
+}
+static inline int sys_close(int fd) {
+    return (int)sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+static inline int64_t sys_lseek(int fd, int64_t off, int wh) {
+    return sc6(SYS_lseek, fd, off, wh, 0, 0, 0);
+}
+static inline int64_t sys_read(int fd, void *buf, size_t n) {
+    return sc6(SYS_read, fd, (int64_t)buf, (int64_t)n, 0, 0, 0);
+}
+static inline int64_t sys_write(int fd, const void *buf, size_t n) {
+    return sc6(SYS_write, fd, (int64_t)buf, (int64_t)n, 0, 0, 0);
+}
+static inline int sys_ftruncate(int fd, int64_t sz) {
+    return (int)sc6(SYS_ftruncate, fd, sz, 0, 0, 0, 0);
+}
+static inline void *sys_mmap(size_t len) {
+    int64_t r = sc6(SYS_mmap, 0, (int64_t)len, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (r < 0 && r >= -4095) return NULL;
+    return (void *)r;
+}
+static inline void sys_munmap(void *p, size_t len) {
+    if (p && len) sc6(SYS_munmap, (int64_t)p, (int64_t)len, 0, 0, 0, 0);
+}
+__attribute__((noreturn)) static inline void sys_exit(int code) {
+    sc6(SYS_exit, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+void *memset(void *dst, int v, size_t n) {
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    uint8_t c = (uint8_t)v;
+    for (size_t i = 0; i < n; i++) d[i] = c;
+    return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t n) {
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    const volatile uint8_t *s = (const volatile uint8_t *)src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    const volatile uint8_t *s = (const volatile uint8_t *)src;
+    if (d < s) {
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *p = (const uint8_t *)a, *q = (const uint8_t *)b;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] != q[i]) return (int)p[i] - (int)q[i];
+    }
+    return 0;
+}
+
+static size_t xstrlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int xstrcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(uint8_t)*a - (int)(uint8_t)*b;
+}
+
+static int64_t xwrite_fd(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < n) {
+        int64_t w = sys_write(fd, p + off, n - off);
+        if (w == -4) continue;
+        if (w <= 0) return -1;
+        off += (size_t)w;
+    }
+    return (int64_t)off;
+}
+
+static int64_t xread_fd(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < n) {
+        int64_t r = sys_read(fd, p + off, n - off);
+        if (r == -4) continue;
+        if (r < 0) return -1;
+        if (r == 0) break;
+        off += (size_t)r;
+    }
+    return (int64_t)off;
+}
+
+static void prints(int fd, const char *s) { xwrite_fd(fd, s, xstrlen(s)); }
+static void print_u64(int fd, uint64_t v) {
+    char buf[24];
+    int i = 24;
+    if (v == 0) { xwrite_fd(fd, "0", 1); return; }
+    while (v) { buf[--i] = (char)('0' + (v % 10)); v /= 10; }
+    xwrite_fd(fd, buf + i, (size_t)(24 - i));
+}
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static uint32_t be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+}
+static uint64_t be64(const uint8_t *p) {
+    return ((uint64_t)be32(p) << 32) | (uint64_t)be32(p + 4);
+}
+static uint32_t le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t le64(const uint8_t *p) {
+    return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
+}
+
+/* ---------------- CRC32 (LE & BE), CRC64 (ECMA), SHA-256 ---------------- */
+
+static uint32_t crc32_le(uint32_t crc, const uint8_t *buf, size_t len) {
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0U);
+    }
+    return ~crc;
+}
+
+static uint32_t crc32_be(uint32_t crc, uint8_t byte) {
+    crc ^= ((uint32_t)byte << 24);
+    for (int b = 0; b < 8; b++)
+        crc = (crc & 0x80000000U) ? ((crc << 1) ^ 0x04c11db7U) : (crc << 1);
+    return crc;
+}
+
+static uint64_t crc64_le(uint64_t crc, const uint8_t *buf, size_t len) {
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xc96c5795d7870f42ULL : 0ULL);
+    }
+    return ~crc;
+}
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t buf[64];
+    uint32_t datalen;
+} sha256_ctx_t;
+
+static const uint32_t SHA256_K[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+};
+
+static inline uint32_t ror32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_transform(sha256_ctx_t *ctx, const uint8_t d[64]) {
+    uint32_t m[64], a, b, c, dd, e, f, g, h, t1, t2;
+    for (int i = 0; i < 16; i++) m[i] = be32(d + i * 4);
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ror32(m[i-15], 7) ^ ror32(m[i-15], 18) ^ (m[i-15] >> 3);
+        uint32_t s1 = ror32(m[i-2], 17) ^ ror32(m[i-2], 19) ^ (m[i-2] >> 10);
+        m[i] = m[i-16] + s0 + m[i-7] + s1;
+    }
+    a = ctx->state[0]; b = ctx->state[1]; c = ctx->state[2]; dd = ctx->state[3];
+    e = ctx->state[4]; f = ctx->state[5]; g = ctx->state[6]; h = ctx->state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        t1 = h + S1 + ch + SHA256_K[i] + m[i];
+        uint32_t S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        t2 = S0 + maj;
+        h = g; g = f; f = e; e = dd + t1; dd = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += dd;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void sha256_init(sha256_ctx_t *ctx) {
+    ctx->state[0] = 0x6a09e667; ctx->state[1] = 0xbb67ae85;
+    ctx->state[2] = 0x3c6ef372; ctx->state[3] = 0xa54ff53a;
+    ctx->state[4] = 0x510e527f; ctx->state[5] = 0x9b05688c;
+    ctx->state[6] = 0x1f83d9ab; ctx->state[7] = 0x5be0cd19;
+    ctx->bitlen = 0; ctx->datalen = 0;
+}
+
+static void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        ctx->buf[ctx->datalen++] = data[i];
+        if (ctx->datalen == 64) {
+            sha256_transform(ctx, ctx->buf);
+            ctx->bitlen += 512;
+            ctx->datalen = 0;
+        }
+    }
+}
+
+static void sha256_final(sha256_ctx_t *ctx, uint8_t out[32]) {
+    uint32_t i = ctx->datalen;
+    ctx->buf[i++] = 0x80;
+    if (i > 56) {
+        while (i < 64) ctx->buf[i++] = 0;
+        sha256_transform(ctx, ctx->buf);
+        i = 0;
+    }
+    while (i < 56) ctx->buf[i++] = 0;
+    ctx->bitlen += (uint64_t)ctx->datalen * 8ULL;
+    for (int j = 0; j < 8; j++) ctx->buf[63 - j] = (uint8_t)(ctx->bitlen >> (j * 8));
+    sha256_transform(ctx, ctx->buf);
+    for (int j = 0; j < 8; j++) {
+        out[j * 4 + 0] = (uint8_t)(ctx->state[j] >> 24);
+        out[j * 4 + 1] = (uint8_t)(ctx->state[j] >> 16);
+        out[j * 4 + 2] = (uint8_t)(ctx->state[j] >> 8);
+        out[j * 4 + 3] = (uint8_t)(ctx->state[j]);
+    }
+}
+
+/* ---------------- Buffered input slice & extent output sink ---------------- */
+
+#define SLICE_BUF_SZ 65536
+typedef struct {
+    int fd;
+    uint64_t base_off;
+    uint64_t len;
+    uint64_t pos;
+    uint32_t buf_pos;
+    uint32_t buf_len;
+    int hash_in;
+    sha256_ctx_t sha;
+    uint8_t buf[SLICE_BUF_SZ];
+} slice_in_t;
+
+static int slice_init(slice_in_t *in, int fd, uint64_t off, uint64_t len, int hash_in) {
+    in->fd = fd;
+    in->base_off = off;
+    in->len = len;
+    in->pos = 0;
+    in->buf_pos = 0;
+    in->buf_len = 0;
+    in->hash_in = hash_in;
+    if (hash_in) sha256_init(&in->sha);
+    return sys_lseek(fd, (int64_t)off, SEEK_SET) < 0 ? -1 : 0;
+}
+
+static int slice_refill(slice_in_t *in) {
+    if (in->pos >= in->len) return 0;
+    uint64_t rem = in->len - in->pos;
+    size_t want = rem > SLICE_BUF_SZ ? SLICE_BUF_SZ : (size_t)rem;
+    int64_t r = xread_fd(in->fd, in->buf, want);
+    if (r <= 0) return -1;
+    if (in->hash_in) sha256_update(&in->sha, in->buf, (size_t)r);
+    in->buf_pos = 0;
+    in->buf_len = (uint32_t)r;
+    in->pos += (uint64_t)r;
+    return 1;
+}
+
+static inline int slice_getc(slice_in_t *in, uint8_t *out) {
+    if (in->buf_pos >= in->buf_len) {
+        if (slice_refill(in) <= 0) return -1;
+    }
+    *out = in->buf[in->buf_pos++];
+    return 0;
+}
+
+static int slice_read(slice_in_t *in, uint8_t *dst, size_t n) {
+    while (n > 0) {
+        if (in->buf_pos >= in->buf_len) {
+            if (slice_refill(in) <= 0) return -1;
+        }
+        size_t avail = in->buf_len - in->buf_pos;
+        size_t take = n < avail ? n : avail;
+        memcpy(dst, in->buf + in->buf_pos, take);
+        in->buf_pos += (uint32_t)take;
+        dst += take;
+        n -= take;
+    }
+    return 0;
+}
+
+static uint64_t slice_consumed(const slice_in_t *in) {
+    return in->pos - (uint64_t)(in->buf_len - in->buf_pos);
+}
+
+#define MAX_EXTENTS 256
+typedef struct {
+    uint64_t start_block;
+    uint64_t num_blocks;
+} extent_t;
+
+typedef struct {
+    int out_fd;
+    uint64_t block_size;
+    uint64_t part_size;
+    const extent_t *exts;
+    uint32_t n_exts;
+    uint32_t cur_ext;
+    uint64_t ext_rem;
+    uint64_t ext_file_off;
+    uint32_t blk_check_id;
+    uint32_t blk_crc32;
+    uint64_t blk_crc64;
+    sha256_ctx_t blk_sha;
+    uint8_t wbuf[65536];
+    uint32_t wpos;
+    uint64_t wbase;
+} ext_sink_t;
+
+static int sink_flush(ext_sink_t *s) {
+    if (s->wpos == 0) return 0;
+    if (sys_lseek(s->out_fd, (int64_t)s->wbase, SEEK_SET) < 0) return -1;
+    if (xwrite_fd(s->out_fd, s->wbuf, s->wpos) < 0) return -1;
+    s->wpos = 0;
+    return 0;
+}
+
+static int sink_init(ext_sink_t *s, int out_fd, uint64_t block_size, uint64_t part_size,
+                     const extent_t *exts, uint32_t n_exts) {
+    if (n_exts == 0) return -1;
+    s->out_fd = out_fd;
+    s->block_size = block_size;
+    s->part_size = part_size;
+    s->exts = exts;
+    s->n_exts = n_exts;
+    s->cur_ext = 0;
+    s->ext_file_off = exts[0].start_block * block_size;
+    s->ext_rem = exts[0].num_blocks * block_size;
+    s->blk_check_id = 0;
+    s->wpos = 0;
+    s->wbase = s->ext_file_off;
+    return 0;
+}
+
+static void sink_begin_check(ext_sink_t *s, uint32_t check_id) {
+    s->blk_check_id = check_id;
+    s->blk_crc32 = 0;
+    s->blk_crc64 = 0;
+    if (check_id == 10) sha256_init(&s->blk_sha);
+}
+
+static int sink_write(ext_sink_t *s, const uint8_t *data, size_t n) {
+    if (s->blk_check_id == 1) s->blk_crc32 = crc32_le(s->blk_crc32, data, n);
+    else if (s->blk_check_id == 4) s->blk_crc64 = crc64_le(s->blk_crc64, data, n);
+    else if (s->blk_check_id == 10) sha256_update(&s->blk_sha, data, n);
+
+    while (n > 0) {
+        while (s->ext_rem == 0) {
+            if (sink_flush(s) < 0) return -1;
+            s->cur_ext++;
+            if (s->cur_ext >= s->n_exts) return -1;
+            s->ext_file_off = s->exts[s->cur_ext].start_block * s->block_size;
+            s->ext_rem = s->exts[s->cur_ext].num_blocks * s->block_size;
+            s->wbase = s->ext_file_off;
+        }
+        size_t take = n < s->ext_rem ? n : (size_t)s->ext_rem;
+        if (s->ext_file_off < s->part_size) {
+            uint64_t p_rem = s->part_size - s->ext_file_off;
+            size_t wt = take < p_rem ? take : (size_t)p_rem;
+            size_t off = 0;
+            while (off < wt) {
+                if (s->wpos == 0) s->wbase = s->ext_file_off + off;
+                size_t space = sizeof(s->wbuf) - s->wpos;
+                size_t cp = (wt - off) < space ? (wt - off) : space;
+                memcpy(s->wbuf + s->wpos, data + off, cp);
+                s->wpos += (uint32_t)cp;
+                off += cp;
+                if (s->wpos == sizeof(s->wbuf) && sink_flush(s) < 0) return -1;
+            }
+        }
+        s->ext_file_off += take;
+        s->ext_rem -= take;
+        data += take;
+        n -= take;
+    }
+    return 0;
+}
+
+/* ---------------- XZ / LZMA2 Decoder ---------------- */
+
+#define RC_TOP_VALUE (1U << 24)
+#define PROB_INIT    1024U
+
+typedef struct {
+    uint16_t is_match[12][16];
+    uint16_t is_rep[12];
+    uint16_t is_rep_g0[12];
+    uint16_t is_rep_g1[12];
+    uint16_t is_rep_g2[12];
+    uint16_t is_rep0_long[12][16];
+    uint16_t pos_slot[4][64];
+    uint16_t spec_pos[128];
+    uint16_t align[16];
+    struct {
+        uint16_t choice, choice2;
+        uint16_t low[16][8];
+        uint16_t mid[16][8];
+        uint16_t high[256];
+    } len_dec, rep_len_dec;
+    uint16_t lit_probs[16 * 0x300];
+
+    uint32_t range, code;
+    uint64_t comp_rem;
+    uint32_t state, rep0, rep1, rep2, rep3;
+    uint32_t lc, lp, pb;
+    int props_set;
+
+    uint8_t *dict;
+    uint32_t dict_size;
+    uint32_t dict_pos;
+    uint32_t processed_pos;
+} lzma2_dec_t;
+
+static void lzma_init_probs(lzma2_dec_t *d) {
+    uint16_t *p = (uint16_t *)d;
+    size_t n = offsetof(lzma2_dec_t, range) / sizeof(uint16_t);
+    for (size_t i = 0; i < n; i++) p[i] = PROB_INIT;
+    d->state = 0;
+    d->rep0 = d->rep1 = d->rep2 = d->rep3 = 0;
+}
+
+static inline int rc_norm(lzma2_dec_t *d, slice_in_t *in) {
+    if (d->range < RC_TOP_VALUE) {
+        if (d->comp_rem == 0) return -1;
+        uint8_t b;
+        if (slice_getc(in, &b) < 0) return -1;
+        d->comp_rem--;
+        d->range <<= 8;
+        d->code = (d->code << 8) | b;
+    }
+    return 0;
+}
+
+static inline int rc_bit(lzma2_dec_t *d, slice_in_t *in, uint16_t *prob, int *out_bit) {
+    if (rc_norm(d, in) < 0) return -1;
+    uint32_t p = *prob;
+    uint32_t bound = (d->range >> 11) * p;
+    if (d->code < bound) {
+        d->range = bound;
+        *prob = (uint16_t)(p + ((2048U - p) >> 5));
+        *out_bit = 0;
+    } else {
+        d->range -= bound;
+        d->code -= bound;
+        *prob = (uint16_t)(p - (p >> 5));
+        *out_bit = 1;
+    }
+    return 0;
+}
+
+static inline int rc_direct_bits(lzma2_dec_t *d, slice_in_t *in, uint32_t nbits, uint32_t *out) {
+    uint32_t res = 0;
+    for (uint32_t i = 0; i < nbits; i++) {
+        if (rc_norm(d, in) < 0) return -1;
+        d->range >>= 1;
+        uint32_t t = (d->code - d->range) >> 31;
+        d->code -= d->range & (t - 1U);
+        res = (res << 1) | (1U - t);
+    }
+    *out = res;
+    return 0;
+}
+
+static inline int rc_tree(lzma2_dec_t *d, slice_in_t *in, uint16_t *probs, uint32_t nbits, uint32_t *out) {
+    uint32_t m = 1;
+    for (uint32_t i = 0; i < nbits; i++) {
+        int b;
+        if (rc_bit(d, in, &probs[m], &b) < 0) return -1;
+        m = (m << 1) | (uint32_t)b;
+    }
+    *out = m - (1U << nbits);
+    return 0;
+}
+
+static inline int rc_rev_tree(lzma2_dec_t *d, slice_in_t *in, uint16_t *probs, uint32_t nbits, uint32_t *out) {
+    uint32_t m = 1, sym = 0;
+    for (uint32_t i = 0; i < nbits; i++) {
+        int b;
+        if (rc_bit(d, in, &probs[m], &b) < 0) return -1;
+        m = (m << 1) | (uint32_t)b;
+        sym |= ((uint32_t)b << i);
+    }
+    *out = sym;
+    return 0;
+}
+
+static int rc_len(lzma2_dec_t *d, slice_in_t *in, int is_rep, uint32_t pos_state, uint32_t *out) {
+    uint16_t *c1 = is_rep ? &d->rep_len_dec.choice : &d->len_dec.choice;
+    uint16_t *c2 = is_rep ? &d->rep_len_dec.choice2 : &d->len_dec.choice2;
+    int b;
+    if (rc_bit(d, in, c1, &b) < 0) return -1;
+    if (b == 0) {
+        return rc_tree(d, in, is_rep ? d->rep_len_dec.low[pos_state] : d->len_dec.low[pos_state], 3, out);
+    }
+    if (rc_bit(d, in, c2, &b) < 0) return -1;
+    uint32_t v;
+    if (b == 0) {
+        if (rc_tree(d, in, is_rep ? d->rep_len_dec.mid[pos_state] : d->len_dec.mid[pos_state], 3, &v) < 0) return -1;
+        *out = 8 + v;
+        return 0;
+    }
+    if (rc_tree(d, in, is_rep ? d->rep_len_dec.high : d->len_dec.high, 8, &v) < 0) return -1;
+    *out = 16 + v;
+    return 0;
+}
+
+static inline uint8_t dict_get(const lzma2_dec_t *d, uint32_t dist1) {
+    /* dist1 is 1-based distance */
+    uint32_t idx = (d->dict_pos >= dist1) ? (d->dict_pos - dist1)
+                                           : (d->dict_size + d->dict_pos - dist1);
+    return d->dict[idx];
+}
+
+static int dict_flush_chunk(lzma2_dec_t *d, ext_sink_t *sink, uint32_t *flushed_pos) {
+    if (d->dict_pos > *flushed_pos) {
+        if (sink_write(sink, d->dict + *flushed_pos, d->dict_pos - *flushed_pos) < 0) return -1;
+        *flushed_pos = d->dict_pos;
+    }
+    return 0;
+}
+
+static int fail_msg(const char *m) { prints(2, "payload_tool: "); prints(2, m); prints(2, "\n"); return -1; }
+
+static int lzma2_decode_block(lzma2_dec_t *d, slice_in_t *in, ext_sink_t *sink) {
+    uint32_t flushed_pos = 0;
+    d->dict_pos = 0;
+    d->processed_pos = 0;
+    d->props_set = 0;
+    lzma_init_probs(d);
+
+    for (;;) {
+        uint8_t ctrl;
+        if (slice_getc(in, &ctrl) < 0) return fail_msg("lzma2 eof ctrl");
+        if (ctrl == 0x00) {
+            if (dict_flush_chunk(d, sink, &flushed_pos) < 0) return fail_msg("lzma2 flush");
+            return 0;
+        }
+        if (ctrl <= 0x02) {
+            /* Uncompressed chunk */
+            uint8_t szb[2];
+            if (slice_read(in, szb, 2) < 0) return fail_msg("lzma2 uncomp hdr");
+            uint32_t usize = ((uint32_t)be16(szb)) + 1U;
+            if (ctrl == 0x01) {
+                if (dict_flush_chunk(d, sink, &flushed_pos) < 0) return fail_msg("lzma2 uflush");
+                d->dict_pos = 0;
+                d->processed_pos = 0;
+                flushed_pos = 0;
+            }
+            while (usize > 0) {
+                uint32_t space = d->dict_size - d->dict_pos;
+                uint32_t take = usize < space ? usize : space;
+                if (slice_read(in, d->dict + d->dict_pos, take) < 0) return fail_msg("lzma2 uread");
+                d->dict_pos += take;
+                d->processed_pos += take;
+                usize -= take;
+                if (d->dict_pos == d->dict_size) {
+                    if (dict_flush_chunk(d, sink, &flushed_pos) < 0) return fail_msg("lzma2 uwflush");
+                    d->dict_pos = 0;
+                    flushed_pos = 0;
+                }
+            }
+            continue;
+        }
+        if (ctrl < 0x80) return fail_msg("lzma2 bad ctrl");
+
+        /* Compressed LZMA chunk */
+        uint8_t hdr[4];
+        if (slice_read(in, hdr, 4) < 0) return fail_msg("lzma2 chdr");
+        uint32_t usize = (((uint32_t)(ctrl & 0x1f) << 16) | be16(hdr)) + 1U;
+        uint32_t csize = (uint32_t)be16(hdr + 2) + 1U;
+        int reset_mode = (ctrl >> 5) & 3;
+        if (reset_mode == 3) {
+            if (dict_flush_chunk(d, sink, &flushed_pos) < 0) return fail_msg("lzma2 cflush");
+            d->dict_pos = 0;
+            d->processed_pos = 0;
+            flushed_pos = 0;
+        }
+        if (reset_mode >= 2) {
+            uint8_t prop;
+            if (slice_getc(in, &prop) < 0) return fail_msg("lzma2 prop eof");
+            if (prop >= 9 * 5 * 5) return fail_msg("lzma2 bad prop");
+            d->lc = prop % 9; prop /= 9;
+            d->lp = prop % 5; d->pb = prop / 5;
+            if (d->lc + d->lp > 4) return fail_msg("lzma2 lc+lp>4");
+            d->props_set = 1;
+        } else if (!d->props_set) {
+            return fail_msg("lzma2 no props");
+        }
+        if (reset_mode >= 1) lzma_init_probs(d);
+
+        /* Range coder init */
+        uint8_t rc_init[5];
+        if (csize < 5 || slice_read(in, rc_init, 5) < 0 || rc_init[0] != 0) return fail_msg("lzma2 rc_init");
+        d->range = 0xFFFFFFFFU;
+        d->code = be32(rc_init + 1);
+        d->comp_rem = csize - 5;
+
+        uint32_t pos_mask = (1U << d->pb) - 1U;
+        uint32_t lp_mask = (1U << d->lp) - 1U;
+        uint32_t rem = usize;
+
+        while (rem > 0) {
+            uint32_t pstate = d->processed_pos & pos_mask;
+            int bit;
+            if (rc_bit(d, in, &d->is_match[d->state][pstate], &bit) < 0) return fail_msg("lzma2 is_match");
+            if (bit == 0) {
+                uint8_t prev = (d->processed_pos == 0) ? 0 : dict_get(d, 1);
+                uint32_t lidx = ((d->processed_pos & lp_mask) << d->lc) | ((uint32_t)prev >> (8 - d->lc));
+                uint16_t *probs = &d->lit_probs[lidx * 0x300];
+                uint32_t sym = 1;
+                if (d->state >= 7) {
+                    if (d->rep0 >= d->dict_size || d->rep0 >= d->processed_pos) return fail_msg("lzma2 lit rep");
+                    uint8_t mbyte = dict_get(d, d->rep0 + 1U);
+                    while (sym < 0x100) {
+                        uint32_t mb = ((mbyte >> 7) & 1U);
+                        mbyte <<= 1;
+                        int lb;
+                        if (rc_bit(d, in, &probs[((1U + mb) << 8) + sym], &lb) < 0) return fail_msg("lzma2 mlit");
+                        sym = (sym << 1) | (uint32_t)lb;
+                        if (mb != (uint32_t)lb) break;
+                    }
+                    while (sym < 0x100) {
+                        int lb;
+                        if (rc_bit(d, in, &probs[sym], &lb) < 0) return fail_msg("lzma2 lit2");
+                        sym = (sym << 1) | (uint32_t)lb;
+                    }
+                } else {
+                    while (sym < 0x100) {
+                        int lb;
+                        if (rc_bit(d, in, &probs[sym], &lb) < 0) return fail_msg("lzma2 lit1");
+                        sym = (sym << 1) | (uint32_t)lb;
+                    }
+                }
+                d->dict[d->dict_pos++] = (uint8_t)(sym & 0xff);
+                d->processed_pos++;
+                rem--;
+                d->state = (d->state < 4) ? 0 : (d->state < 10 ? d->state - 3 : d->state - 6);
+                if (d->dict_pos == d->dict_size) {
+                    if (dict_flush_chunk(d, sink, &flushed_pos) < 0) return fail_msg("lzma2 dflush1");
+                    d->dict_pos = 0; flushed_pos = 0;
+                }
+            } else {
+                uint32_t mlen = 0;
+                if (rc_bit(d, in, &d->is_rep[d->state], &bit) < 0) return fail_msg("lzma2 is_rep");
+                if (bit == 0) {
+                    d->rep3 = d->rep2; d->rep2 = d->rep1; d->rep1 = d->rep0;
+                    if (rc_len(d, in, 0, pstate, &mlen) < 0) return fail_msg("lzma2 len");
+                    mlen += 2;
+                    d->state = d->state < 7 ? 7 : 10;
+                    uint32_t pslot;
+                    uint32_t l2p = (mlen - 2 < 4) ? (mlen - 2) : 3;
+                    if (rc_tree(d, in, d->pos_slot[l2p], 6, &pslot) < 0) return fail_msg("lzma2 pslot");
+                    if (pslot < 4) {
+                        d->rep0 = pslot;
+                    } else {
+                        uint32_t ndb = (pslot >> 1) - 1;
+                        uint32_t dist = (2U | (pslot & 1U)) << ndb;
+                        uint32_t extra = 0;
+                        if (pslot < 14) {
+                            if (rc_rev_tree(d, in, &d->spec_pos[dist - pslot], ndb, &extra) < 0) return fail_msg("lzma2 spec");
+                            d->rep0 = dist + extra;
+                        } else {
+                            uint32_t dbits = 0, abits = 0;
+                            if (rc_direct_bits(d, in, ndb - 4, &dbits) < 0) return fail_msg("lzma2 dbits");
+                            if (rc_rev_tree(d, in, d->align, 4, &abits) < 0) return fail_msg("lzma2 align");
+                            d->rep0 = dist + (dbits << 4) + abits;
+                        }
+                    }
+                    if (d->rep0 >= d->dict_size || d->rep0 >= d->processed_pos) return fail_msg("lzma2 dist");
+                } else {
+                    if (rc_bit(d, in, &d->is_rep_g0[d->state], &bit) < 0) return fail_msg("lzma2 g0");
+                    if (bit == 0) {
+                        if (rc_bit(d, in, &d->is_rep0_long[d->state][pstate], &bit) < 0) return fail_msg("lzma2 g0l");
+                        if (bit == 0) {
+                            if (d->rep0 >= d->dict_size || d->rep0 >= d->processed_pos) return fail_msg("lzma2 srep dist");
+                            d->state = d->state < 7 ? 9 : 11;
+                            mlen = 1;
+                            goto copy_match;
+                        }
+                    } else {
+                        uint32_t dist;
+                        if (rc_bit(d, in, &d->is_rep_g1[d->state], &bit) < 0) return fail_msg("lzma2 g1");
+                        if (bit == 0) {
+                            dist = d->rep1;
+                        } else {
+                            if (rc_bit(d, in, &d->is_rep_g2[d->state], &bit) < 0) return fail_msg("lzma2 g2");
+                            if (bit == 0) dist = d->rep2;
+                            else { dist = d->rep3; d->rep3 = d->rep2; }
+                            d->rep2 = d->rep1;
+                        }
+                        d->rep1 = d->rep0;
+                        d->rep0 = dist;
+                    }
+                    if (rc_len(d, in, 1, pstate, &mlen) < 0) return fail_msg("lzma2 rlen");
+                    mlen += 2;
+                    d->state = d->state < 7 ? 8 : 11;
+                }
+            copy_match:
+                if (mlen > rem || d->rep0 >= d->dict_size || d->rep0 >= d->processed_pos) return fail_msg("lzma2 copylen");
+                while (mlen > 0) {
+                    d->dict[d->dict_pos] = dict_get(d, d->rep0 + 1U);
+                    d->dict_pos++;
+                    d->processed_pos++;
+                    rem--;
+                    mlen--;
+                    if (d->dict_pos == d->dict_size) {
+                        if (dict_flush_chunk(d, sink, &flushed_pos) < 0) return fail_msg("lzma2 dflush2");
+                        d->dict_pos = 0; flushed_pos = 0;
+                    }
+                }
+            }
+        }
+        if (rc_norm(d, in) < 0 || d->comp_rem != 0) return fail_msg("lzma2 rc_end");
+    }
+}
+
+static int xz_vli_mem(const uint8_t *p, size_t len, size_t *off, uint64_t *val) {
+    uint64_t v = 0;
+    uint32_t sh = 0;
+    while (*off < len) {
+        uint8_t b = p[(*off)++];
+        v |= ((uint64_t)(b & 0x7f)) << sh;
+        if ((b & 0x80) == 0) { *val = v; return 0; }
+        sh += 7;
+        if (sh >= 63) return -1;
+    }
+    return -1;
+}
+
+static int xz_vli_stream(slice_in_t *in, uint64_t *val) {
+    uint64_t v = 0;
+    uint32_t sh = 0;
+    for (;;) {
+        uint8_t b;
+        if (slice_getc(in, &b) < 0) return -1;
+        v |= ((uint64_t)(b & 0x7f)) << sh;
+        if ((b & 0x80) == 0) { *val = v; return 0; }
+        sh += 7;
+        if (sh >= 63) return -1;
+    }
+}
+
+static int xz_decode_stream(slice_in_t *in, ext_sink_t *sink) {
+    uint8_t shdr[12];
+    if (slice_read(in, shdr, 12) < 0) return fail_msg("xz shdr read");
+    if (memcmp(shdr, "\xfd" "7zXZ\0", 6) != 0) return fail_msg("xz bad magic");
+    if (shdr[6] != 0 || crc32_le(0, shdr + 6, 2) != le32(shdr + 8)) return fail_msg("xz shdr crc");
+    uint32_t check_id = shdr[7] & 0x0f;
+    size_t check_sz = (check_id == 0) ? 0 : (check_id == 1) ? 4 : (check_id == 4) ? 8 : (check_id == 10) ? 32 : 999;
+    if (check_sz == 999) return fail_msg("xz bad checkid");
+
+    uint8_t *dict = NULL;
+    size_t dict_cap = 0;
+    lzma2_dec_t *dec = (lzma2_dec_t *)sys_mmap(sizeof(lzma2_dec_t));
+    if (!dec) return fail_msg("xz mmap dec");
+
+    int rc = -1;
+    for (;;) {
+        uint8_t b0;
+        if (slice_getc(in, &b0) < 0) { fail_msg("xz blk eof"); goto out; }
+        if (b0 == 0x00) {
+            /* Stream Index */
+            uint64_t nrec = 0;
+            if (xz_vli_stream(in, &nrec) < 0) { fail_msg("xz idx nrec"); goto out; }
+            for (uint64_t i = 0; i < nrec; i++) {
+                uint64_t u1, u2;
+                if (xz_vli_stream(in, &u1) < 0 || xz_vli_stream(in, &u2) < 0) { fail_msg("xz idx rec"); goto out; }
+            }
+            while ((slice_consumed(in) & 3U) != 0) {
+                uint8_t pad;
+                if (slice_getc(in, &pad) < 0) { fail_msg("xz idx pad"); goto out; }
+            }
+            uint8_t tail[16]; /* 4-byte index CRC32 + 12-byte stream footer */
+            if (slice_read(in, tail, 16) < 0) { fail_msg("xz tail"); goto out; }
+            if (tail[14] != 'Y' || tail[15] != 'Z') { fail_msg("xz bad YZ"); goto out; }
+            rc = 0;
+            break;
+        }
+
+        size_t bh_sz = ((size_t)b0 + 1U) * 4U;
+        uint8_t bh[1024];
+        bh[0] = b0;
+        if (slice_read(in, bh + 1, bh_sz - 1) < 0) { fail_msg("xz bh read"); goto out; }
+        if (crc32_le(0, bh, bh_sz - 4) != le32(bh + bh_sz - 4)) { fail_msg("xz bh crc"); goto out; }
+
+        uint8_t bflags = bh[1];
+        uint32_t nfilt = (bflags & 3U) + 1U;
+        if (nfilt != 1) { fail_msg("xz nfilt!=1"); goto out; }
+        size_t boff = 2;
+        uint64_t tmp;
+        if ((bflags & 0x40) && xz_vli_mem(bh, bh_sz - 4, &boff, &tmp) < 0) { fail_msg("xz cs vli"); goto out; }
+        if ((bflags & 0x80) && xz_vli_mem(bh, bh_sz - 4, &boff, &tmp) < 0) { fail_msg("xz us vli"); goto out; }
+        uint64_t fid = 0, fpsz = 0;
+        if (xz_vli_mem(bh, bh_sz - 4, &boff, &fid) < 0 ||
+            xz_vli_mem(bh, bh_sz - 4, &boff, &fpsz) < 0) { fail_msg("xz fvli"); goto out; }
+        if (fid != 0x21 || fpsz != 1 || boff >= bh_sz - 4) { fail_msg("xz filter!=lzma2"); goto out; }
+
+        uint8_t dprop = bh[boff] & 0x3f;
+        if (dprop > 40) { fail_msg("xz dprop"); goto out; }
+        uint32_t dict_size = (dprop == 40) ? 0xFFFFFFFFU : (((uint32_t)(2 | (dprop & 1))) << (dprop / 2 + 11));
+        if (dict_size < 4096U) dict_size = 4096U;
+        if (dict_size > 64U * 1024U * 1024U) dict_size = 64U * 1024U * 1024U;
+        if (dict_size > dict_cap) {
+            if (dict) sys_munmap(dict, dict_cap);
+            dict_cap = (dict_size + 4095U) & ~4095U;
+            dict = (uint8_t *)sys_mmap(dict_cap);
+            if (!dict) { fail_msg("xz mmap dict"); goto out; }
+        }
+        dec->dict = dict;
+        dec->dict_size = dict_size;
+
+        uint64_t cstart = slice_consumed(in);
+        sink_begin_check(sink, check_id);
+        if (lzma2_decode_block(dec, in, sink) < 0) goto out;
+        uint64_t clen = slice_consumed(in) - cstart;
+        while ((clen & 3U) != 0) {
+            uint8_t pad;
+            if (slice_getc(in, &pad) < 0 || pad != 0) { fail_msg("xz blk pad"); goto out; }
+            clen++;
+        }
+        if (check_sz > 0) {
+            uint8_t chk[32];
+            if (slice_read(in, chk, check_sz) < 0) { fail_msg("xz chk read"); goto out; }
+            if (check_id == 1 && sink->blk_crc32 != le32(chk)) { fail_msg("xz crc32 mismatch"); goto out; }
+            if (check_id == 4 && sink->blk_crc64 != le64(chk)) { fail_msg("xz crc64 mismatch"); goto out; }
+            if (check_id == 10) {
+                uint8_t digest[32];
+                sha256_final(&sink->blk_sha, digest);
+                if (memcmp(digest, chk, 32) != 0) { fail_msg("xz sha256 mismatch"); goto out; }
+            }
+        }
+        sink->blk_check_id = 0;
+    }
+
+out:
+    if (dict) sys_munmap(dict, dict_cap);
+    sys_munmap(dec, sizeof(lzma2_dec_t));
+    return rc;
+}
+
+/* ---------------- bzip2 (REPLACE_BZ) Decoder ---------------- */
+
+typedef struct {
+    slice_in_t *in;
+    uint64_t bit_buf;
+    int bit_cnt;
+} bz_bits_t;
+
+static int bz_get_bits(bz_bits_t *bs, int n, uint32_t *out) {
+    while (bs->bit_cnt < n) {
+        uint8_t c;
+        if (slice_getc(bs->in, &c) < 0) return -1;
+        bs->bit_buf = (bs->bit_buf << 8) | (uint64_t)c;
+        bs->bit_cnt += 8;
+    }
+    bs->bit_cnt -= n;
+    uint64_t mask = (n == 32) ? 0xFFFFFFFFULL : ((1ULL << n) - 1ULL);
+    *out = (uint32_t)((bs->bit_buf >> bs->bit_cnt) & mask);
+    return 0;
+}
+
+typedef struct {
+    uint8_t lens[258];
+    int limit[24];
+    int base[24];
+    uint16_t perm[258];
+    int minlen, maxlen;
+} bz_huff_t;
+
+static int bz_build_huff(bz_huff_t *h, int alpha) {
+    int minl = 32, maxl = 0;
+    for (int i = 0; i < alpha; i++) {
+        if (h->lens[i] < minl) minl = h->lens[i];
+        if (h->lens[i] > maxl) maxl = h->lens[i];
+    }
+    if (maxl > 20 || minl < 1) return -1;
+    h->minlen = minl; h->maxlen = maxl;
+    for (int i = 0; i < 24; i++) { h->base[i] = 0; h->limit[i] = -1; }
+    int pp = 0;
+    for (int len = minl; len <= maxl; len++) {
+        for (int i = 0; i < alpha; i++) {
+            if (h->lens[i] == len) h->perm[pp++] = (uint16_t)i;
+        }
+    }
+    for (int i = 0; i < alpha; i++) h->base[h->lens[i] + 1]++;
+    for (int i = 1; i < 23; i++) h->base[i] += h->base[i - 1];
+    int vec = 0;
+    for (int len = minl; len <= maxl; len++) {
+        int nb = h->base[len + 1] - h->base[len];
+        vec += nb;
+        h->limit[len] = vec - 1;
+        vec <<= 1;
+    }
+    for (int len = minl + 1; len <= maxl; len++)
+        h->base[len] = ((h->limit[len - 1] + 1) << 1) - h->base[len];
+    return 0;
+}
+
+static int bz_get_sym(bz_bits_t *bs, const bz_huff_t *h, uint32_t *out) {
+    uint32_t zvec = 0;
+    if (bz_get_bits(bs, h->minlen, &zvec) < 0) return -1;
+    int zn = h->minlen;
+    while ((int)zvec > h->limit[zn]) {
+        zn++;
+        if (zn > h->maxlen) return -1;
+        uint32_t bit;
+        if (bz_get_bits(bs, 1, &bit) < 0) return -1;
+        zvec = (zvec << 1) | bit;
+    }
+    int idx = (int)zvec - h->base[zn];
+    if (idx < 0 || idx >= 258) return -1;
+    *out = h->perm[idx];
+    return 0;
+}
+
+static int bzip2_decode_stream(slice_in_t *in, ext_sink_t *sink) {
+    uint8_t hdr[4];
+    if (slice_read(in, hdr, 4) < 0) return -1;
+    if (hdr[0] != 'B' || hdr[1] != 'Z' || hdr[2] != 'h' || hdr[3] < '1' || hdr[3] > '9') return -1;
+    uint32_t blk_max = 100000U * (uint32_t)(hdr[3] - '0');
+    uint32_t *tt = (uint32_t *)sys_mmap((size_t)blk_max * sizeof(uint32_t));
+    bz_huff_t *huffs = (bz_huff_t *)sys_mmap(6U * sizeof(bz_huff_t));
+    uint8_t *selectors = (uint8_t *)sys_mmap(18002U);
+    if (!tt || !huffs || !selectors) {
+        sys_munmap(tt, (size_t)blk_max * sizeof(uint32_t));
+        sys_munmap(huffs, 6U * sizeof(bz_huff_t));
+        sys_munmap(selectors, 18002U);
+        return -1;
+    }
+
+    bz_bits_t bs = { in, 0, 0 };
+    uint32_t combined_crc = 0;
+    int rc = -1;
+
+    for (;;) {
+        uint32_t mh = 0, ml = 0;
+        if (bz_get_bits(&bs, 24, &mh) < 0 || bz_get_bits(&bs, 24, &ml) < 0) goto out;
+        uint64_t magic = ((uint64_t)mh << 24) | (uint64_t)ml;
+        if (magic == 0x177245385090ULL) {
+            uint32_t scrc;
+            if (bz_get_bits(&bs, 32, &scrc) < 0 || scrc != combined_crc) { fail_msg("bz end crc"); goto out; }
+            rc = 0;
+            break;
+        }
+        if (magic != 0x314159265359ULL) { fail_msg("bz bad blkmagic"); goto out; }
+
+        uint32_t blk_crc, rand_bit, orig_ptr;
+        if (bz_get_bits(&bs, 32, &blk_crc) < 0 ||
+            bz_get_bits(&bs, 1, &rand_bit) < 0 ||
+            bz_get_bits(&bs, 24, &orig_ptr) < 0) { fail_msg("bz bhdr"); goto out; }
+        if (rand_bit != 0) { fail_msg("bz rand"); goto out; }
+
+        uint32_t in_use16 = 0;
+        uint8_t seq_to_unseq[256];
+        int n_in_use = 0;
+        if (bz_get_bits(&bs, 16, &in_use16) < 0) goto out;
+        for (int i = 0; i < 16; i++) {
+            if (in_use16 & (1U << (15 - i))) {
+                uint32_t bits = 0;
+                if (bz_get_bits(&bs, 16, &bits) < 0) goto out;
+                for (int j = 0; j < 16; j++) {
+                    if (bits & (1U << (15 - j))) seq_to_unseq[n_in_use++] = (uint8_t)(i * 16 + j);
+                }
+            }
+        }
+        if (n_in_use == 0) { fail_msg("bz n_in_use"); goto out; }
+        int alpha = n_in_use + 2;
+        int eob = alpha - 1;
+
+        uint32_t n_groups = 0, n_sel = 0;
+        if (bz_get_bits(&bs, 3, &n_groups) < 0 || bz_get_bits(&bs, 15, &n_sel) < 0) { fail_msg("bz hdr3"); goto out; }
+        if (n_groups < 2 || n_groups > 6 || n_sel < 1 || n_sel > 18002) { fail_msg("bz ngroups"); goto out; }
+
+        uint8_t sel_mtf[6];
+        for (uint32_t i = 0; i < n_groups; i++) sel_mtf[i] = (uint8_t)i;
+        for (uint32_t i = 0; i < n_sel; i++) {
+            uint32_t j = 0, b;
+            for (;;) {
+                if (bz_get_bits(&bs, 1, &b) < 0) { fail_msg("bz sel1"); goto out; }
+                if (!b) break;
+                j++;
+                if (j >= n_groups) { fail_msg("bz selj"); goto out; }
+            }
+            uint8_t tmp = sel_mtf[j];
+            for (uint32_t k = j; k > 0; k--) sel_mtf[k] = sel_mtf[k - 1];
+            sel_mtf[0] = tmp;
+            selectors[i] = tmp;
+        }
+
+        for (uint32_t g = 0; g < n_groups; g++) {
+            uint32_t curr = 0, b;
+            if (bz_get_bits(&bs, 5, &curr) < 0) { fail_msg("bz cur0"); goto out; }
+            for (int i = 0; i < alpha; i++) {
+                for (;;) {
+                    if (curr < 1 || curr > 20) { fail_msg("bz currange"); goto out; }
+                    if (bz_get_bits(&bs, 1, &b) < 0) { fail_msg("bz curb1"); goto out; }
+                    if (!b) break;
+                    if (bz_get_bits(&bs, 1, &b) < 0) { fail_msg("bz curb2"); goto out; }
+                    curr = b ? (curr - 1U) : (curr + 1U);
+                }
+                huffs[g].lens[i] = (uint8_t)curr;
+            }
+            if (bz_build_huff(&huffs[g], alpha) < 0) { fail_msg("bz bhuff"); goto out; }
+        }
+
+        uint8_t mtf[256];
+        for (int i = 0; i < 256; i++) mtf[i] = (uint8_t)i;
+        uint32_t unzftab[256];
+        for (int i = 0; i < 256; i++) unzftab[i] = 0;
+
+        uint32_t nblock = 0;
+        int group_no = -1, group_pos = 0;
+        const bz_huff_t *cur_huff = NULL;
+
+        for (;;) {
+            if (group_pos == 0) {
+                group_no++;
+                if ((uint32_t)group_no >= n_sel) { fail_msg("bz nsel1"); goto out; }
+                cur_huff = &huffs[selectors[group_no]];
+                group_pos = 50;
+            }
+            group_pos--;
+            uint32_t sym = 0;
+            if (bz_get_sym(&bs, cur_huff, &sym) < 0) { fail_msg("bz sym1"); goto out; }
+            if ((int)sym == eob) break;
+
+            if (sym <= 1) {
+                uint32_t run_len = 0, weight = 1;
+                for (;;) {
+                    run_len += (sym + 1U) * weight;
+                    weight <<= 1;
+                    if (run_len > blk_max - nblock) { fail_msg("bz rlen"); goto out; }
+                    if (group_pos == 0) {
+                        group_no++;
+                        if ((uint32_t)group_no >= n_sel) { fail_msg("bz nsel2"); goto out; }
+                        cur_huff = &huffs[selectors[group_no]];
+                        group_pos = 50;
+                    }
+                    group_pos--;
+                    if (bz_get_sym(&bs, cur_huff, &sym) < 0) { fail_msg("bz sym2"); goto out; }
+                    if (sym > 1) break;
+                }
+                uint8_t ch = seq_to_unseq[mtf[0]];
+                unzftab[ch] += run_len;
+                while (run_len--) tt[nblock++] = ch;
+                if ((int)sym == eob) break;
+            }
+
+            if (nblock >= blk_max) { fail_msg("bz nblk"); goto out; }
+            uint32_t idx = sym - 1;
+            uint8_t tmp = mtf[idx];
+            for (uint32_t j = idx; j > 0; j--) mtf[j] = mtf[j - 1];
+            mtf[0] = tmp;
+            uint8_t ch = seq_to_unseq[tmp];
+            unzftab[ch]++;
+            tt[nblock++] = ch;
+        }
+
+        if (orig_ptr >= nblock) { fail_msg("bz orig"); goto out; }
+        uint32_t cftab[256], sum = 0;
+        for (int i = 0; i < 256; i++) { cftab[i] = sum; sum += unzftab[i]; }
+        for (uint32_t i = 0; i < nblock; i++) {
+            uint8_t b = (uint8_t)(tt[i] & 0xff);
+            tt[cftab[b]++] |= (i << 8);
+        }
+
+        /* Inverse BWT + RLE1 + block CRC32 */
+        uint32_t tpos = tt[orig_ptr] >> 8;
+        uint32_t calc_crc = 0xFFFFFFFFU;
+        uint8_t obuf[4096];
+        size_t opos = 0;
+        int prev_ch = -1, run_cnt = 0;
+
+        for (uint32_t i = 0; i < nblock; i++) {
+            uint8_t b = (uint8_t)(tt[tpos] & 0xff);
+            tpos = tt[tpos] >> 8;
+            if (run_cnt == 4) {
+                for (uint32_t k = 0; k < (uint32_t)b; k++) {
+                    calc_crc = crc32_be(calc_crc, (uint8_t)prev_ch);
+                    obuf[opos++] = (uint8_t)prev_ch;
+                    if (opos == sizeof(obuf)) {
+                        if (sink_write(sink, obuf, opos) < 0) { fail_msg("bz sw1"); goto out; }
+                        opos = 0;
+                    }
+                }
+                prev_ch = -1; run_cnt = 0;
+            } else {
+                if ((int)b == prev_ch) run_cnt++;
+                else { prev_ch = b; run_cnt = 1; }
+                calc_crc = crc32_be(calc_crc, b);
+                obuf[opos++] = b;
+                if (opos == sizeof(obuf)) {
+                    if (sink_write(sink, obuf, opos) < 0) { fail_msg("bz sw2"); goto out; }
+                    opos = 0;
+                }
+            }
+        }
+        if (opos > 0 && sink_write(sink, obuf, opos) < 0) { fail_msg("bz sw3"); goto out; }
+        calc_crc = ~calc_crc;
+        if (calc_crc != blk_crc) { fail_msg("bz blkcrc"); goto out; }
+        combined_crc = ((combined_crc << 1) | (combined_crc >> 31)) ^ blk_crc;
+    }
+
+out:
+    sys_munmap(tt, (size_t)blk_max * sizeof(uint32_t));
+    sys_munmap(huffs, 6U * sizeof(bz_huff_t));
+    sys_munmap(selectors, 18002U);
+    return rc;
+}
+
+/* ---------------- Protobuf / CrAU v2 Manifest Walker ---------------- */
+
+static int pb_varint(const uint8_t *b, size_t len, size_t *off, uint64_t *val) {
+    uint64_t v = 0;
+    uint32_t sh = 0;
+    while (*off < len) {
+        uint8_t c = b[(*off)++];
+        v |= ((uint64_t)(c & 0x7f)) << sh;
+        if ((c & 0x80) == 0) { *val = v; return 0; }
+        sh += 7;
+        if (sh >= 64) return -1;
+    }
+    return -1;
+}
+
+static int pb_next(const uint8_t *b, size_t len, size_t *off, uint32_t *fn,
+                   uint32_t *wt, uint64_t *vint, const uint8_t **bptr, size_t *blen) {
+    if (*off >= len) return 0;
+    uint64_t tag = 0;
+    if (pb_varint(b, len, off, &tag) < 0) return -1;
+    *fn = (uint32_t)(tag >> 3);
+    *wt = (uint32_t)(tag & 7);
+    if (*wt == 0) {
+        if (pb_varint(b, len, off, vint) < 0) return -1;
+    } else if (*wt == 2) {
+        uint64_t l = 0;
+        if (pb_varint(b, len, off, &l) < 0 || l > len - *off) return -1;
+        *bptr = b + *off;
+        *blen = (size_t)l;
+        *off += (size_t)l;
+    } else if (*wt == 5) {
+        if (4 > len - *off) return -1;
+        *off += 4;
+    } else if (*wt == 1) {
+        if (8 > len - *off) return -1;
+        *off += 8;
+    } else {
+        return -1;
+    }
+    return 1;
+}
+
+static void parse_part_info(const uint8_t *b, size_t len, uint64_t *out_sz,
+                            uint8_t out_hash[32], int *has_hash) {
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    while (pb_next(b, len, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn == 1 && wt == 0) *out_sz = v;
+        else if (fn == 2 && wt == 2 && bl == 32) { memcpy(out_hash, bp, 32); *has_hash = 1; }
+    }
+}
+
+static int parse_extent(const uint8_t *b, size_t len, extent_t *ext) {
+    ext->start_block = 0; ext->num_blocks = 0;
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    while (pb_next(b, len, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn == 1 && wt == 0) ext->start_block = v;
+        else if (fn == 2 && wt == 0) ext->num_blocks = v;
+    }
+    return ext->num_blocks > 0 ? 0 : -1;
+}
+
+static int open_payload(const char *path, int *out_fd, uint8_t **out_man,
+                        size_t *out_mansz, uint64_t *out_dstart) {
+    int fd = sys_open(path, O_RDONLY, 0);
+    if (fd < 0) { prints(2, "payload_tool: cannot open payload\n"); return -1; }
+    uint8_t hdr[24];
+    if (xread_fd(fd, hdr, 24) != 24 || memcmp(hdr, "CrAU", 4) != 0) {
+        prints(2, "payload_tool: invalid CrAU magic\n");
+        sys_close(fd); return -1;
+    }
+    uint64_t ver = be64(hdr + 4);
+    uint64_t msz = be64(hdr + 12);
+    uint32_t ssz = be32(hdr + 20);
+    if (ver != 2 || msz == 0 || msz > 64ULL * 1024ULL * 1024ULL) {
+        prints(2, "payload_tool: unsupported payload version or manifest size\n");
+        sys_close(fd); return -1;
+    }
+    uint8_t *man = (uint8_t *)sys_mmap((size_t)((msz + 4095ULL) & ~4095ULL));
+    if (!man || xread_fd(fd, man, (size_t)msz) != (int64_t)msz) {
+        prints(2, "payload_tool: failed to read manifest\n");
+        sys_munmap(man, (size_t)((msz + 4095ULL) & ~4095ULL));
+        sys_close(fd); return -1;
+    }
+    *out_fd = fd; *out_man = man; *out_mansz = (size_t)msz;
+    *out_dstart = 24ULL + msz + (uint64_t)ssz;
+    return 0;
+}
+
+static int run_op(int pfd, uint64_t dstart, uint64_t bsize, uint64_t part_sz,
+                  int out_fd, const uint8_t *opb, size_t oplen) {
+    uint64_t type = 999, doff = 0, dlen = 0;
+    int has_dhash = 0;
+    uint8_t dhash[32];
+    extent_t exts[MAX_EXTENTS];
+    uint32_t n_exts = 0;
+
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    while (pb_next(opb, oplen, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn == 1 && wt == 0) type = v;
+        else if (fn == 2 && wt == 0) doff = v;
+        else if (fn == 3 && wt == 0) dlen = v;
+        else if (fn == 6 && wt == 2) {
+            if (n_exts >= MAX_EXTENTS || parse_extent(bp, bl, &exts[n_exts]) < 0) return -1;
+            n_exts++;
+        } else if (fn == 8 && wt == 2 && bl == 32) {
+            memcpy(dhash, bp, 32); has_dhash = 1;
+        }
+    }
+    if (n_exts == 0) return 0;
+
+    ext_sink_t sink;
+    if (sink_init(&sink, out_fd, bsize, part_sz, exts, n_exts) < 0) return fail_msg("sink_init");
+
+    if (type == 6) {
+        /* ZERO */
+        static const uint8_t ZBUF[4096] = {0};
+        for (uint32_t i = 0; i < n_exts; i++) {
+            uint64_t bytes = exts[i].num_blocks * bsize;
+            while (bytes > 0) {
+                size_t chunk = bytes > sizeof(ZBUF) ? sizeof(ZBUF) : (size_t)bytes;
+                if (sink_write(&sink, ZBUF, chunk) < 0) return fail_msg("zero write");
+                bytes -= chunk;
+            }
+        }
+        return sink_flush(&sink) < 0 ? fail_msg("zero flush") : 0;
+    }
+
+    slice_in_t *in = (slice_in_t *)sys_mmap(sizeof(slice_in_t));
+    if (!in) return fail_msg("mmap in");
+    int rc = -1;
+    if (slice_init(in, pfd, dstart + doff, dlen, has_dhash) < 0) { fail_msg("slice_init"); goto out; }
+
+    if (type == 0) {
+        /* REPLACE */
+        uint8_t buf[32768];
+        uint64_t rem = dlen;
+        while (rem > 0) {
+            size_t take = rem > sizeof(buf) ? sizeof(buf) : (size_t)rem;
+            if (slice_read(in, buf, take) < 0 || sink_write(&sink, buf, take) < 0) { fail_msg("raw rw"); goto out; }
+            rem -= take;
+        }
+        rc = 0;
+    } else if (type == 1) {
+        rc = bzip2_decode_stream(in, &sink);
+        if (rc < 0) fail_msg("bz stream");
+    } else if (type == 8) {
+        rc = xz_decode_stream(in, &sink);
+    } else {
+        prints(2, "payload_tool: unsupported op type ");
+        print_u64(2, type);
+        prints(2, "\n");
+        goto out;
+    }
+
+    if (rc == 0 && sink_flush(&sink) < 0) { fail_msg("end flush"); rc = -1; }
+    if (rc == 0 && has_dhash) {
+        while (in->pos < in->len) {
+            if (slice_refill(in) <= 0) { rc = -1; break; }
+        }
+        if (rc == 0) {
+            uint8_t digest[32];
+            sha256_final(&in->sha, digest);
+            if (memcmp(digest, dhash, 32) != 0) {
+                prints(2, "payload_tool: op SHA-256 mismatch\n");
+                rc = -1;
+            }
+        }
+    }
+
+out:
+    sys_munmap(in, sizeof(slice_in_t));
+    return rc;
+}
+
+static int cmd_list(const char *path) {
+    int pfd; uint8_t *man; size_t msz; uint64_t dstart;
+    if (open_payload(path, &pfd, &man, &msz, &dstart) < 0) return 1;
+
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    while (pb_next(man, msz, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn != 13 || wt != 2) continue;
+        char pname[128] = {0};
+        uint64_t psz = 0, nops = 0;
+        size_t poff = 0;
+        uint32_t pfn, pwt; uint64_t pv; const uint8_t *pbp; size_t pbl;
+        while (pb_next(bp, bl, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
+            if (pfn == 1 && pwt == 2) {
+                size_t cl = pbl < sizeof(pname) - 1 ? pbl : sizeof(pname) - 1;
+                memcpy(pname, pbp, cl); pname[cl] = 0;
+            } else if (pfn == 7 && pwt == 2) {
+                uint8_t dummy[32]; int dh = 0;
+                parse_part_info(pbp, pbl, &psz, dummy, &dh);
+            } else if (pfn == 8 && pwt == 2) {
+                nops++;
+            }
+        }
+        if (pname[0]) {
+            prints(1, pname); prints(1, "\t");
+            print_u64(1, psz); prints(1, "\t");
+            print_u64(1, nops); prints(1, "\n");
+        }
+    }
+    sys_munmap(man, (msz + 4095U) & ~4095U);
+    sys_close(pfd);
+    return 0;
+}
+
+static int cmd_extract(const char *ppath, const char *target, const char *opath) {
+    char clean[128];
+    size_t tlen = xstrlen(target);
+    if (tlen == 0 || tlen >= sizeof(clean)) return 1;
+    memcpy(clean, target, tlen + 1);
+    if (tlen > 4 && xstrcmp(clean + tlen - 4, ".img") == 0) clean[tlen - 4] = 0;
+
+    int pfd; uint8_t *man; size_t msz; uint64_t dstart;
+    if (open_payload(ppath, &pfd, &man, &msz, &dstart) < 0) return 1;
+
+    uint64_t bsize = 4096;
+    const uint8_t *found = NULL;
+    size_t found_len = 0;
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    while (pb_next(man, msz, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn == 3 && wt == 0 && v > 0) bsize = v;
+        else if (fn == 13 && wt == 2) {
+            size_t poff = 0;
+            uint32_t pfn, pwt; uint64_t pv; const uint8_t *pbp; size_t pbl;
+            while (pb_next(bp, bl, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
+                if (pfn == 1 && pwt == 2 && pbl == xstrlen(clean) &&
+                    memcmp(pbp, clean, pbl) == 0) {
+                    found = bp; found_len = bl; break;
+                }
+            }
+            if (found) break;
+        }
+    }
+    if (!found) {
+        prints(2, "payload_tool: partition not found: "); prints(2, clean); prints(2, "\n");
+        sys_munmap(man, (msz + 4095U) & ~4095U); sys_close(pfd);
+        return 1;
+    }
+
+    uint64_t part_sz = 0, total_ops = 0;
+    uint8_t exp_hash[32]; int has_hash = 0;
+    size_t poff = 0;
+    uint32_t pfn, pwt; uint64_t pv; const uint8_t *pbp; size_t pbl;
+    while (pb_next(found, found_len, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
+        if (pfn == 7 && pwt == 2) parse_part_info(pbp, pbl, &part_sz, exp_hash, &has_hash);
+        else if (pfn == 8 && pwt == 2) total_ops++;
+    }
+
+    prints(1, "Extracting "); prints(1, clean); prints(1, " (");
+    print_u64(1, part_sz >> 20); prints(1, " MiB, ");
+    print_u64(1, total_ops); prints(1, " ops)...\n");
+
+    int out_fd = sys_open(opath, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (out_fd < 0) {
+        prints(2, "payload_tool: cannot create output\n");
+        sys_munmap(man, (msz + 4095U) & ~4095U); sys_close(pfd);
+        return 1;
+    }
+
+    int rc = 0;
+    uint64_t done_ops = 0;
+    poff = 0;
+    while (pb_next(found, found_len, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
+        if (pfn == 8 && pwt == 2) {
+            if (run_op(pfd, dstart, bsize, part_sz ? part_sz : ~0ULL, out_fd, pbp, pbl) < 0) {
+                prints(2, "payload_tool: op decode failed\n");
+                rc = 1; break;
+            }
+            done_ops++;
+            if (total_ops > 32 && (done_ops % 32 == 0 || done_ops == total_ops)) {
+                prints(1, "  progress: "); print_u64(1, done_ops);
+                prints(1, "/"); print_u64(1, total_ops); prints(1, "\n");
+            }
+        }
+    }
+
+    if (rc == 0 && part_sz > 0) {
+        if (sys_ftruncate(out_fd, (int64_t)part_sz) < 0) rc = 1;
+    }
+    if (rc == 0 && has_hash && part_sz > 0) {
+        sha256_ctx_t sha; sha256_init(&sha);
+        if (sys_lseek(out_fd, 0, SEEK_SET) < 0) rc = 1;
+        uint8_t vbuf[32768];
+        uint64_t rem = part_sz;
+        while (rc == 0 && rem > 0) {
+            size_t want = rem > sizeof(vbuf) ? sizeof(vbuf) : (size_t)rem;
+            int64_t r = xread_fd(out_fd, vbuf, want);
+            if (r <= 0) { rc = 1; break; }
+            sha256_update(&sha, vbuf, (size_t)r);
+            rem -= (uint64_t)r;
+        }
+        if (rc == 0) {
+            uint8_t got[32]; sha256_final(&sha, got);
+            if (memcmp(got, exp_hash, 32) != 0) {
+                prints(2, "payload_tool: final SHA-256 verification failed!\n");
+                rc = 1;
+            }
+        }
+    }
+
+    sys_close(out_fd);
+    sys_munmap(man, (msz + 4095U) & ~4095U);
+    sys_close(pfd);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && xstrcmp(argv[1], "list") == 0)
+        return cmd_list(argv[2]);
+    if (argc == 5 && xstrcmp(argv[1], "extract") == 0)
+        return cmd_extract(argv[2], argv[3], argv[4]);
+    prints(2, "Usage: payload_tool list <payload.bin> | extract <payload.bin> <part> <out.img>\n");
+    return 1;
+}
+
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile(
+        "ldr x0, [sp]\n"
+        "add x1, sp, #8\n"
+        "and sp, x1, #-16\n"
+        "bl main\n"
+        "mov x8, #93\n"
+        "svc #0\n"
+    );
+}
