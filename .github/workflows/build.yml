@@ -134,7 +134,7 @@ jobs:
         uses: easimon/maximize-build-space@master
         with:
           root-reserve-mb: 6144
-          swap-size-mb: 6144
+          swap-size-mb: 4096
           build-mount-path: '/twrp-build'
           remove-dotnet: 'false'
           remove-android: 'false'
@@ -158,7 +158,7 @@ jobs:
           git config --global user.email "ayanokoji@users.noreply.github.com"
           git config --global color.ui false
           yes | repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-12.1
-          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j$(nproc)
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j12
           df -h /twrp-build
 
       - name: Overlay device/xiaomi/camellia, apply patches, and prune .repo
