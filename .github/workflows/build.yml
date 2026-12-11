@@ -219,6 +219,7 @@ jobs:
               b'system/bin/dmremove',
               b'system/bin/payload_tool',
               b'system/etc/twrp.flags',
+              b'system/etc/mke2fs.conf',
           ):
               assert marker in cpio, f'Missing in compiled ramdisk: {marker}'
 

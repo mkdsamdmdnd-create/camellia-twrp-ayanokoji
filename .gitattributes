@@ -1,0 +1,29 @@
+# Force LF everywhere. Windows git.exe uses core.autocrlf=true in its own
+# gitconfig, which rewrites these files to CRLF and breaks shell shebangs.
+* text=auto eol=lf
+
+*.sh            text eol=lf
+*.rc            text eol=lf
+*.py            text eol=lf
+*.c             text eol=lf
+*.h             text eol=lf
+*.cpp           text eol=lf
+*.hpp           text eol=lf
+*.xml           text eol=lf
+*.mk            text eol=lf
+*.bp            text eol=lf
+*.patch         text eol=lf
+twrp.flags      text eol=lf
+recovery.fstab  text eol=lf
+system.prop     text eol=lf
+
+# Extensionless scripts and binaries in the recovery ramdisk overlay.
+device/xiaomi/camellia/recovery/root/system/bin/* text eol=lf
+
+# Binary files must never be converted.
+*.img   binary
+*.bin   binary
+*.dtb   binary
+*.so    binary
+*.ta    binary
+*.png   binary

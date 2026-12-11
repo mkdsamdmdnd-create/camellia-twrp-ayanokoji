@@ -1,0 +1,63 @@
+diff --git a/mtp/ffs/MtpDevHandle.cpp b/mtp/ffs/MtpDevHandle.cpp
+index e22ba55..5fd3226 100644
+--- a/mtp/ffs/MtpDevHandle.cpp
++++ b/mtp/ffs/MtpDevHandle.cpp
+@@ -29,6 +29,7 @@
+ #include <sys/endian.h>
+ #include <unistd.h>
+ 
++#include "MtpDebug.h"
+ #include "MtpDevHandle.h"
+ 
+ constexpr char mtp_dev_path[] = "/dev/mtp_usb";
+@@ -60,8 +61,14 @@ int MtpDevHandle::sendEvent(mtp_event me) {
+ }
+ 
+ int MtpDevHandle::start(bool /* ptp */) {
++	// /dev/mtp_usb is an exclusive device node: the writer must not hold a
++	// second handle while reopening it, or open() fails with -EBUSY.
++	mFd.reset();
+ 	mFd.reset(TEMP_FAILURE_RETRY(open(mtp_dev_path, O_RDWR)));
+-	if (mFd == -1) return -1;
++	if (mFd == -1) {
++		MTPE("cannot open %s: %s", mtp_dev_path, strerror(errno));
++		return -1;
++	}
+ 	return 0;
+ }
+ 
+diff --git a/mtp/ffs/MtpServer.cpp b/mtp/ffs/MtpServer.cpp
+index 2a9e305..96d38e2 100755
+--- a/mtp/ffs/MtpServer.cpp
++++ b/mtp/ffs/MtpServer.cpp
+@@ -168,15 +168,8 @@ void MtpServer::run() {
+ 	if (mHandle->start(mPtp)) {
+ 		MTPE("Failed to start usb driver!\n");
+ 		mHandle->close();
+-        int controlFd = open(FFS_MTP_EP0, O_RDWR);
+-        bool ffs_ok = access(FFS_MTP_EP0, W_OK) == 0;
+-        if (ffs_ok) {
+-            bool aio_compat = android::base::GetBoolProperty("sys.usb.ffs.aio_compat", false);
+-            mHandle = aio_compat ? new MtpFfsCompatHandle(controlFd) : new MtpFfsHandle(controlFd);
+-            mHandle->writeDescriptors(mPtp);
+-        } else {
+-            mHandle = new MtpDevHandle(controlFd);
+-        }
++		// twmtp_MtpServer::start() calls run() again, so the device node is
++		// retried until the gadget function is ready.
+ 		return;
+ 	}
+ 
+diff --git a/mtp/ffs/mtp_MtpServer.cpp b/mtp/ffs/mtp_MtpServer.cpp
+index ce890d1..008da7e 100755
+--- a/mtp/ffs/mtp_MtpServer.cpp
++++ b/mtp/ffs/mtp_MtpServer.cpp
+@@ -74,7 +74,7 @@ void twmtp_MtpServer::start()
+ 		MTPD("Opening FFS EPO\n");
+ 		controlFd = open(FFS_MTP_EP0, O_RDWR);
+ 	} else {
+-		controlFd = open(mtp_device, O_WRONLY);
++		controlFd = open(mtp_device, O_RDWR);
+ 	}
+ 	if (controlFd < 0) {
+ 		MTPE("could not open MTP driver, errno: %d\n", errno);
