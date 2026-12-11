@@ -185,7 +185,10 @@ jobs:
           export LC_ALL=C
           source build/envsetup.sh
           lunch twrp_camellia-eng
-          mka bootimage -j$(nproc)
+          # Leave 1 vCPU (and its RAM share) for the Actions runner agent and
+          # loop-swap I/O. -j$(nproc) starved the heartbeat during lld linking.
+          free -h
+          mka bootimage -j3
           df -h /twrp-build
 
       - name: Package & verify compiled boot.img
