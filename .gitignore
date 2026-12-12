@@ -20,6 +20,10 @@ work/dmctl
 work/dmremove
 work/payload_tool
 
+# Build output (keep the folder, not the images)
+out/*.img
+out/*.md5
+
 # Extracted ramdisk / scratch / test artifacts
 .freebuff/
 work/_twrp_extract/
