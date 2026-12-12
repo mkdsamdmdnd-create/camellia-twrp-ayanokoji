@@ -188,7 +188,7 @@ jobs:
           # Leave 1 vCPU (and its RAM share) for the Actions runner agent and
           # loop-swap I/O. -j$(nproc) starved the heartbeat during lld linking.
           free -h
-          mka bootimage -j2
+          mka bootimage -j1
           df -h /twrp-build
 
       - name: Package & verify compiled boot.img
