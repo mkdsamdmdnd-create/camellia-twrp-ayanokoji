@@ -1,0 +1,106 @@
+diff --git a/gui/action.cpp b/gui/action.cpp
+--- a/gui/action.cpp
++++ b/gui/action.cpp
+@@ -20,6 +20,8 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <errno.h>
++#include <sys/select.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
+@@ -1380,6 +1382,84 @@
+ 
+ }
+ 
++// Run a shell command and show what it does: stream stdout/stderr into the
++// GUI console, and honour "progress=<0-100>" lines as progress bar updates.
++// Unlike TWFunc::Exec_Cmd, this keeps the user informed during long jobs.
++static int Run_Command_Streamed(const std::string& command)
++{
++	FILE* fp = popen((command + " 2>&1").c_str(), "r");
++	if (fp == NULL) {
++		LOGERR("Unable to run command '%s': %s\n", command.c_str(), strerror(errno));
++		return -1;
++	}
++
++	// Unbuffered reads: the pipe must not hide lines behind stdio buffering,
++	// otherwise the console stalls until the command prints more data.
++	setvbuf(fp, NULL, _IONBF, 0);
++
++	gui_print("Running: %s\n", command.c_str());
++
++	const int fd = fileno(fp);
++	time_t start = time(NULL);
++	int shown = 0, status = 0;
++	char line[1024];
++	fd_set fdset;
++	struct timeval timeout;
++
++	for (;;) {
++		FD_ZERO(&fdset);
++		FD_SET(fd, &fdset);
++		timeout.tv_sec = 0;
++		timeout.tv_usec = 250000;
++
++		int ready = select(fd + 1, &fdset, NULL, NULL, &timeout);
++		if (ready < 0) {
++			if (errno == EINTR)
++				continue;
++			break;
++		}
++		if (ready == 0) {
++			// No output at the moment: move the bar slowly so the user can
++			// see that the command is still running. A script that prints
++			// progress=N lines overrides this value.
++			int pct = 3 + (int)difftime(time(NULL), start) * 2;
++			if (pct > 85)
++				pct = 85;
++			if (pct > shown) {
++				shown = pct;
++				DataManager::SetValue("ui_progress", pct);
++			}
++			continue;
++		}
++
++		if (fgets(line, sizeof(line), fp) == NULL)
++			break;
++
++		if (strncmp(line, "progress=", 9) == 0) {
++			int pct = atoi(line + 9);
++			if (pct < 0)
++				pct = 0;
++			if (pct > 100)
++				pct = 100;
++			if (pct > shown) {
++				shown = pct;
++				DataManager::SetValue("ui_progress", pct);
++			}
++			continue;
++		}
++
++		gui_print("%s", line);
++	}
++
++	int rc = pclose(fp);
++	if (rc != -1 && WIFEXITED(rc))
++		status = WEXITSTATUS(rc);
++	else
++		status = -1;
++
++	return status;
++}
++
+ int GUIAction::cmd(std::string arg)
+ {
+ 	int op_status = 0;
+@@ -1389,7 +1469,7 @@
+ 	if (simulate) {
+ 		simulate_progress_bar();
+ 	} else {
+-		op_status = TWFunc::Exec_Cmd(arg);
++		op_status = Run_Command_Streamed(arg);
+ 		if (op_status != 0)
+ 			op_status = 1;
+ 	}

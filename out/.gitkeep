@@ -1,0 +1,9 @@
+# Build output
+
+The finished TWRP image for camellia lands here.
+
+- File: `TWRP-3.8.0-Ayanokoji-camellia-boot.img`
+- Hashes: `TWRP-3.8.0-Ayanokoji-camellia-boot.img.md5`
+- Source: GitHub Actions workflow `build.yml`, step "Package & verify compiled boot.img"
+
+Local helper builds (`make build`, `make verify`) still use the project root.

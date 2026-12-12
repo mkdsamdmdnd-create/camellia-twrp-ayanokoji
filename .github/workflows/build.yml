@@ -195,9 +195,10 @@ jobs:
         run: |
           IMG="/twrp-build/out/target/product/camellia/boot.img"
           ls -lh "$IMG"
-          cp "$IMG" "${GITHUB_WORKSPACE}/TWRP-3.8.0-Ayanokoji-camellia-boot.img"
-          cd "${GITHUB_WORKSPACE}"
-          md5sum TWRP-3.8.0-Ayanokoji-camellia-boot.img
+          mkdir -p "${GITHUB_WORKSPACE}/out"
+          cp "$IMG" "${GITHUB_WORKSPACE}/out/TWRP-3.8.0-Ayanokoji-camellia-boot.img"
+          cd "${GITHUB_WORKSPACE}/out"
+          md5sum TWRP-3.8.0-Ayanokoji-camellia-boot.img | tee TWRP-3.8.0-Ayanokoji-camellia-boot.img.md5
           sha256sum TWRP-3.8.0-Ayanokoji-camellia-boot.img
           python3 - << 'PY'
           import gzip, struct, subprocess
@@ -255,4 +256,4 @@ jobs:
         with:
           name: twrp-camellia-source-boot-img
           retention-days: 30
-          path: TWRP-3.8.0-Ayanokoji-camellia-boot.img
+          path: out/TWRP-3.8.0-Ayanokoji-camellia-boot.img

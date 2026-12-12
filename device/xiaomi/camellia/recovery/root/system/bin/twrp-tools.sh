@@ -17,6 +17,11 @@ say() {
     echo "$*" >>"$LOG" 2>/dev/null
 }
 
+# Tell the TWRP GUI how far we are (0-100). The GUI reads progress=N lines.
+progress() {
+    echo "progress=$1"
+}
+
 die() {
     say "E:$*"
     exit 1
@@ -58,6 +63,11 @@ cmd_backup_imei() {
     sums="$dest/sha256sums.txt"
     : >"$sums"
     count=0
+    total=0
+    for p in $parts; do
+        [ -e "$BYNAME/$p" ] && total=$((total + 1))
+    done
+    progress 5
     for p in $parts; do
         dev="$BYNAME/$p"
         if [ ! -e "$dev" ]; then
@@ -71,6 +81,7 @@ cmd_backup_imei() {
         printf '%s  %s.img\n' "$h" "$p" >>"$sums"
         say "ok   $p ($sz bytes)"
         count=$((count + 1))
+        [ "$total" -gt 0 ] && progress $((5 + (count * 90) / total))
     done
     sync
     [ "$count" -gt 0 ] || die "no critical partitions found"
@@ -81,12 +92,14 @@ cmd_backup_imei() {
 cmd_export_logs() {
     dest=$(pick_dest "Logs" 1) || exit 1
     say "Exporting logs to $dest"
+    progress 10
     copied=0
     for f in /tmp/recovery.log /tmp/format-data.log /tmp/lpfix.log /tmp/nvt-touch.log /tmp/vbmeta-flash.log /tmp/twrp-tools.log /tmp/partdoc.log; do
         if [ -f "$f" ]; then
             cp -f "$f" "$dest/" && copied=$((copied + 1))
         fi
     done
+    progress 55
     if [ -d /tmp/lpmeta ]; then
         mkdir -p "$dest/lpmeta"
         cp -f /tmp/lpmeta/*.log "$dest/lpmeta/" 2>/dev/null || true
@@ -99,6 +112,7 @@ cmd_export_logs() {
         lpmeta info >"$dest/lpmeta-info.txt" 2>&1 || true
         lpmeta free >>"$dest/lpmeta-info.txt" 2>&1 || true
     fi
+    progress 90
     sync
     say "Done: exported $copied log files + system diagnostics to $dest"
 }
@@ -121,6 +135,8 @@ cmd_disable_vbmeta() {
     mkdir -p "$work" || die "cannot create $work"
 
     say "Disabling AVB/dm-verity on slot $sfx"
+    progress 10
+    step=10
     for base in vbmeta vbmeta_system vbmeta_vendor; do
         dev="$BYNAME/${base}${sfx}"
         [ -e "$dev" ] || { say "skip ${base}${sfx} (missing)"; continue; }
@@ -140,6 +156,8 @@ cmd_disable_vbmeta() {
         dd if="$dev" of="$work/${base}.img" bs=1 count="$img_sz" 2>/dev/null || { rm -rf "$work"; die "cannot read $dev"; }
         VB_ROOT="$ROOT" VB_SLOT="$sfx" /system/bin/vbmeta-flash.sh "/$base" "$work" "${base}.img" 0 \
             || { rm -rf "$work"; die "vbmeta-flash.sh failed on ${base}${sfx}"; }
+        step=$((step + 25))
+        progress "$step"
     done
     rm -rf "$work"
     say "Done: slot $sfx vbmeta verification disabled"

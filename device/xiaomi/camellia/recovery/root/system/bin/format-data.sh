@@ -15,6 +15,11 @@ say() {
     echo "$*" >>"$LOG"
 }
 
+# Tell the TWRP GUI how far we are (0-100). The GUI reads progress=N lines.
+progress() {
+    echo "progress=$1"
+}
+
 run_logged() {
     out=$("$@" 2>&1)
     rc=$?
@@ -39,6 +44,7 @@ real_ud=$(readlink -f "$USERDATA" 2>/dev/null)
 [ -n "$real_ud" ] || real_ud="$USERDATA"
 ud_base=${real_ud##*/}
 say "userdata=$USERDATA ($real_ud)"
+progress 10
 
 # Unmount any active /data or emulated storage mounts first (deepest first).
 for mp in $(awk '$2 ~ /^\/(storage|sdcard|data)(\/|$)/ {print $2}' /proc/mounts 2>/dev/null | sort -r); do
@@ -46,6 +52,7 @@ for mp in $(awk '$2 ~ /^\/(storage|sdcard|data)(\/|$)/ {print $2}' /proc/mounts 
     umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
 done
 
+progress 30
 # Tear down any device-mapper device (e.g. dm-6 / userdata from metadata
 # encryption) claiming userdata, otherwise make_f2fs fails with EBUSY.
 removed_dms=""
@@ -73,6 +80,7 @@ for slave in /sys/block/dm-*/slaves/"$ud_base"; do
     fi
 done
 
+progress 45
 # Remove FBE key material from the metadata partition.
 if [ -e "$METADATA" ]; then
     real_mt=$(readlink -f "$METADATA" 2>/dev/null)
@@ -102,6 +110,7 @@ if [ -e "$METADATA" ]; then
 fi
 
 # Format userdata as f2fs with Android options (-g android), matching fstab.
+progress 60
 say "Formatting $real_ud as f2fs..."
 run_logged make_f2fs -f -g android -l userdata "$real_ud"
 rc=$?
@@ -111,6 +120,7 @@ if [ "$rc" -ne 0 ]; then
     exit "$rc"
 fi
 
+progress 80
 if command -v sload_f2fs >/dev/null 2>&1; then
     run_logged sload_f2fs -t /data "$real_ud"
     s_rc=$?
@@ -121,6 +131,7 @@ if command -v sload_f2fs >/dev/null 2>&1; then
     fi
 fi
 
+progress 90
 mkdir -p /tmp/fmt_data
 if mount -t f2fs "$real_ud" /tmp/fmt_data 2>/dev/null; then
     mkdir -p /tmp/fmt_data/media/0

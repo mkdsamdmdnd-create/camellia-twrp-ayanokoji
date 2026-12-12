@@ -1,0 +1,99 @@
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -3764,6 +3764,59 @@
+ }
+ 
+ 
++// update_engine creates its own device-mapper devices for the A/B snapshot
++// (system_a, system_a-cow, ...). TWRP maps the same names when it mounts the
++// super partitions, so those maps must be released first. Without this,
++// DM_DEV_CREATE fails with "Device or resource busy" and the OTA aborts.
++// Unlike Unmap_Super_Devices this keeps the TWPartition objects, so the
++// partitions can be prepared again after the update.
++bool TWPartitionManager::Unmap_Super_Devices_For_OTA() {
++	bool ok = true;
++	struct stat st;
++
++#ifndef TW_EXCLUDE_APEX
++	twrpApex apex;
++	apex.Unmount();
++#endif
++
++	for (auto* part : Partitions) {
++		if (!part->Is_Super)
++			continue;
++		std::string bare_name = Get_Bare_Partition_Name(part->Get_Mount_Point());
++#ifdef AB_OTA_UPDATER
++		bare_name += Get_Active_Slot_Suffix();
++#endif
++		part->UnMount(false);
++		LOGINFO("OTA: removing dynamic partition: %s\n", bare_name.c_str());
++		if (!DestroyLogicalPartition(bare_name)) {
++			LOGERR("OTA: unable to remove %s\n", bare_name.c_str());
++			ok = false;
++		}
++		// Drop the by-name symlink TWRP made for the old dm device, so
++		// Prepare_Super_Volume can point it at the new one later.
++		std::string by_name = "/dev/block/bootdevice/by-name/" + bare_name;
++		if (lstat(by_name.c_str(), &st) == 0 && S_ISLNK(st.st_mode))
++			unlink(by_name.c_str());
++	}
++
++	// The COW devices belong to super too and use up the names update_engine
++	// needs. Remove every one that is left over.
++	DIR* d = opendir("/dev/block/mapper");
++	if (d != NULL) {
++		struct dirent* de;
++		while ((de = readdir(d)) != NULL) {
++			std::string name = de->d_name;
++			if (name.size() > 4 && name.compare(name.size() - 4, 4, "-cow") == 0) {
++				LOGINFO("OTA: removing cow partition: %s\n", name.c_str());
++				if (!DestroyLogicalPartition(name))
++					LOGINFO("OTA: %s is already gone\n", name.c_str());
++			}
++		}
++		closedir(d);
++	}
++	return ok;
++}
++
+ bool TWPartitionManager::Check_Pending_Merges() {
+ 	auto sm = android::snapshot::SnapshotManager::NewForFirstStageMount();
+ 	if (!sm) {
+diff --git a/partitions.hpp b/partitions.hpp
+--- a/partitions.hpp
++++ b/partitions.hpp
+@@ -409,6 +409,7 @@
+ 	int Set_Crypto_Type(const char* crypto_type);                             // Sets encryption type for FDE (block) and FBE (file) devices (ro.crypto.type)
+ 	void Unlock_Block_Partitions();                                           // Unlock all block devices after update_engine runs
+ 	bool Unmap_Super_Devices();                                               // Unmap super devices in TWRP
++	bool Unmap_Super_Devices_For_OTA();                                      // Unmap super devices before update_engine runs
+ 	bool Check_Pending_Merges();                                              // Check and run pending merges on data for VAB devices
+ 
+ private:
+diff --git a/twrpinstall/twinstall.cpp b/twrpinstall/twinstall.cpp
+--- a/twrpinstall/twinstall.cpp
++++ b/twrpinstall/twinstall.cpp
+@@ -334,6 +334,9 @@
+ 			PartitionManager.Mount_By_Path("/vendor", false);
+ 			TWFunc::copy_file("/system/bin/sh", "/tmp/sh", 0755);
+ 			mount("/tmp/sh", "/system/bin/sh", "auto", MS_BIND, NULL);
++			// update_engine needs the dm names system_a, system_a-cow, ...
++			// for the snapshot. Release TWRP's maps first.
++			PartitionManager.Unmap_Super_Devices_For_OTA();
+ 			ret_val = Run_Update_Binary(path, wipe_cache, AB_OTA_ZIP_TYPE);
+ 			umount("/system/bin/sh");
+ 			unlink("/tmp/sh");
+@@ -341,8 +344,10 @@
+ 				PartitionManager.UnMount_By_Path("/vendor", false);
+ 			if (!system_mount_state)
+ 				PartitionManager.UnMount_By_Path(PartitionManager.Get_Android_Root_Path(), false);
+-			if (android::base::GetBoolProperty("ro.virtual_ab.enabled", false)) {
++			if (android::base::GetBoolProperty("ro.virtual_ab.enabled", false) ||
++					android::base::GetBoolProperty("ro.boot.dynamic_partitions", false)) {
+ 				PartitionManager.Unlock_Block_Partitions();
++				// Map the super partitions again for the rest of the session.
+ 				PartitionManager.Prepare_All_Super_Volumes();
+ 				gui_warn("mount_vab_partitions=Devices on super may not mount until rebooting recovery.");
+ 			}
