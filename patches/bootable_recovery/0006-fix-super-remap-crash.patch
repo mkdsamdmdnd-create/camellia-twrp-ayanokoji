@@ -1,0 +1,58 @@
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -3597,16 +3597,22 @@
+ 
+ bool TWPartitionManager::Prepare_All_Super_Volumes() {
+ 	bool status = true;
+-	std::vector<TWPartition*>::iterator iter;
+-
+-	for (iter = Partitions.begin(); iter != Partitions.end(); iter++) {
+-		if ((*iter)->Is_Super) {
+-			if (!Prepare_Super_Volume(*iter)) {
+-				status = false;
+-				Partitions.erase(iter--);
+-			}
+-			PartitionManager.Output_Partition(*iter);
+-		}
++
++	for (auto iter = Partitions.begin(); iter != Partitions.end(); ) {
++		if (!(*iter)->Is_Super) {
++			++iter;
++			continue;
++		}
++		if (!Prepare_Super_Volume(*iter)) {
++			// Drop the volume without touching the invalid iterator. The old
++			// code used it again in Output_Partition, which crashed recovery
++			// with SIGSEGV after a failed update.
++			status = false;
++			iter = Partitions.erase(iter);
++			continue;
++		}
++		PartitionManager.Output_Partition(*iter);
++		++iter;
+ 	}
+ 	Update_System_Details();
+ 	return status;
+diff --git a/twrpinstall/twinstall.cpp b/twrpinstall/twinstall.cpp
+--- a/twrpinstall/twinstall.cpp
++++ b/twrpinstall/twinstall.cpp
+@@ -347,9 +347,15 @@
+ 			if (android::base::GetBoolProperty("ro.virtual_ab.enabled", false) ||
+ 					android::base::GetBoolProperty("ro.boot.dynamic_partitions", false)) {
+ 				PartitionManager.Unlock_Block_Partitions();
+-				// Map the super partitions again for the rest of the session.
+-				PartitionManager.Prepare_All_Super_Volumes();
+-				gui_warn("mount_vab_partitions=Devices on super may not mount until rebooting recovery.");
++				if (ret_val == INSTALL_SUCCESS) {
++					// Map the super partitions again for the rest of the session.
++					PartitionManager.Prepare_All_Super_Volumes();
++					gui_warn("mount_vab_partitions=Devices on super may not mount until rebooting recovery.");
++				} else {
++					// Remapping after a failed update can fail and kill recovery,
++					// so leave super alone and ask for a recovery restart.
++					gui_warn("mount_vab_reboot=Update failed. Super is unmapped. Reboot recovery before mounting system.");
++				}
+ 			}
+ 			gui_warn("flash_ab_reboot=To flash additional zips, please reboot recovery to switch to the updated slot.");
+ 			DataManager::GetValue(TW_AUTO_REFLASHTWRP_VAR, reflashtwrp);
