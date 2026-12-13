@@ -177,7 +177,9 @@ jobs:
           df -h /twrp-build
 
       - name: Build TWRP bootimage for camellia
-        timeout-minutes: 90
+        # -j1 finished the successful run in ~51 min, so 90 min was too tight;
+        # -j2 lost the runner heartbeat at ~54 min. Keep -j1 and allow 150 min.
+        timeout-minutes: 150
         working-directory: /twrp-build
         run: |
           set -o pipefail

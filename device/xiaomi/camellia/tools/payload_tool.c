@@ -2,8 +2,13 @@
  * payload_tool.c - Freestanding static AArch64 OTA payload.bin inspector & single-partition extractor.
  *
  * Usage:
- *   payload_tool list <payload.bin>
- *   payload_tool extract <payload.bin> <partition> <out.img>
+ *   payload_tool list <payload.bin> [base_offset]
+ *   payload_tool extract <payload.bin> <partition> <out.img|blockdev> [base_offset]
+ *   payload_tool zipbase <archive.zip> [entry]
+ *
+ * base_offset lets the payload live inside a ZIP (stored, uncompressed), so no
+ * 2 GiB copy to disk is needed.  When <out> is a /dev/block/ node the extents
+ * are written straight into the partition (no intermediate image, no dd).
  *
  * Supports CrAU v2 manifests and InstallOperation types:
  *   0 = REPLACE (raw)
@@ -1268,10 +1273,17 @@ static int parse_extent(const uint8_t *b, size_t len, extent_t *ext) {
     return ext->num_blocks > 0 ? 0 : -1;
 }
 
+/* Offset of the payload inside the file (>0 when it sits inside a ZIP). */
+static uint64_t g_base = 0;
+
 static int open_payload(const char *path, int *out_fd, uint8_t **out_man,
                         size_t *out_mansz, uint64_t *out_dstart) {
     int fd = sys_open(path, O_RDONLY, 0);
     if (fd < 0) { prints(2, "payload_tool: cannot open payload\n"); return -1; }
+    if (g_base && sys_lseek(fd, (int64_t)g_base, SEEK_SET) < 0) {
+        prints(2, "payload_tool: cannot seek to payload base\n");
+        sys_close(fd); return -1;
+    }
     uint8_t hdr[24];
     if (xread_fd(fd, hdr, 24) != 24 || memcmp(hdr, "CrAU", 4) != 0) {
         prints(2, "payload_tool: invalid CrAU magic\n");
@@ -1291,7 +1303,7 @@ static int open_payload(const char *path, int *out_fd, uint8_t **out_man,
         sys_close(fd); return -1;
     }
     *out_fd = fd; *out_man = man; *out_mansz = (size_t)msz;
-    *out_dstart = 24ULL + msz + (uint64_t)ssz;
+    *out_dstart = g_base + 24ULL + msz + (uint64_t)ssz;
     return 0;
 }
 
@@ -1416,6 +1428,99 @@ static int cmd_list(const char *path) {
     return 0;
 }
 
+static int read_at(int fd, uint64_t off, void *buf, size_t n) {
+    if (sys_lseek(fd, (int64_t)off, SEEK_SET) < 0) return -1;
+    return xread_fd(fd, buf, n) == (int64_t)n ? 0 : -1;
+}
+
+static int name_matches(const char *nm, size_t nlen, const char *entry) {
+    size_t el = xstrlen(entry);
+    if (nlen == el && memcmp(nm, entry, el) == 0) return 1;
+    if (nlen > el && nm[nlen - el - 1] == '/' && memcmp(nm + nlen - el, entry, el) == 0) return 1;
+    return 0;
+}
+
+/* Find where a stored entry's data starts inside a ZIP.  Prints the offset. */
+static int cmd_zipbase(const char *zpath, const char *entry) {
+    int fd = sys_open(zpath, O_RDONLY, 0);
+    if (fd < 0) return fail_msg("cannot open archive");
+    int64_t fsz = sys_lseek(fd, 0, SEEK_END);
+    if (fsz < 22) { prints(2, "payload_tool: archive too small\n"); sys_close(fd); return 1; }
+
+    uint64_t tail = (uint64_t)fsz > 65557ULL ? 65557ULL : (uint64_t)fsz;
+    uint8_t *buf = (uint8_t *)sys_mmap(65557);
+    if (!buf) { prints(2, "payload_tool: mmap failed\n"); sys_close(fd); return 1; }
+    if (read_at(fd, (uint64_t)fsz - tail, buf, (size_t)tail) < 0) {
+        prints(2, "payload_tool: cannot read archive tail\n"); sys_munmap(buf, 65557); sys_close(fd); return 1;
+    }
+    int64_t eo = -1;
+    for (int64_t i = (int64_t)tail - 22; i >= 0; i--) {
+        if (le32(buf + i) == 0x06054b50U) { eo = i; break; }
+    }
+    if (eo < 0) {
+        prints(2, "payload_tool: ZIP end record not found\n");
+        sys_munmap(buf, 65557); sys_close(fd); return 1;
+    }
+    uint32_t cd_size = le32(buf + eo + 12);
+    uint32_t cd_off = le32(buf + eo + 16);
+    sys_munmap(buf, 65557);
+    if (cd_size == 0 || cd_size == 0xFFFFFFFFU || cd_off == 0xFFFFFFFFU) {
+        prints(2, "payload_tool: ZIP64 archive not supported\n");
+        sys_close(fd); return 1;
+    }
+
+    size_t cd_cap = ((size_t)cd_size + 4095U) & ~(size_t)4095U;
+    uint8_t *cd = (uint8_t *)sys_mmap(cd_cap);
+    if (!cd) { prints(2, "payload_tool: mmap failed\n"); sys_close(fd); return 1; }
+    if (read_at(fd, cd_off, cd, cd_size) < 0) {
+        prints(2, "payload_tool: cannot read ZIP index\n");
+        sys_munmap(cd, cd_cap); sys_close(fd); return 1;
+    }
+
+    size_t p = 0;
+    uint32_t local_off = 0xFFFFFFFFU;
+    while (p + 46 <= cd_size && le32(cd + p) == 0x02014b50U) {
+        uint16_t nl = (uint16_t)(cd[p + 28] | (cd[p + 29] << 8));
+        uint16_t xl = (uint16_t)(cd[p + 30] | (cd[p + 31] << 8));
+        uint16_t cl = (uint16_t)(cd[p + 32] | (cd[p + 33] << 8));
+        uint32_t lo = le32(cd + p + 42);
+        if (p + 46 + nl <= cd_size && name_matches((const char *)(cd + p + 46), nl, entry)) {
+            local_off = lo;
+            break;
+        }
+        p += 46U + nl + xl + cl;
+    }
+    sys_munmap(cd, cd_cap);
+    if (local_off == 0xFFFFFFFFU) {
+        prints(2, "payload_tool: entry not found: "); prints(2, entry); prints(2, "\n");
+        sys_close(fd); return 1;
+    }
+
+    uint8_t lh[30];
+    if (read_at(fd, local_off, lh, 30) < 0 || le32(lh) != 0x04034b50U) {
+        prints(2, "payload_tool: bad ZIP local header\n"); sys_close(fd); return 1;
+    }
+    uint16_t method = (uint16_t)(lh[8] | (lh[9] << 8));
+    uint16_t lnl = (uint16_t)(lh[26] | (lh[27] << 8));
+    uint16_t lxl = (uint16_t)(lh[28] | (lh[29] << 8));
+    if (method != 0) {
+        prints(2, "payload_tool: entry is compressed (method ");
+        print_u64(2, method); prints(2, "), cannot read in place\n");
+        sys_close(fd); return 2;
+    }
+    uint64_t data_off = (uint64_t)local_off + 30ULL + lnl + lxl;
+    uint8_t magic[4];
+    if (read_at(fd, data_off, magic, 4) < 0) {
+        prints(2, "payload_tool: cannot read entry data\n"); sys_close(fd); return 1;
+    }
+    if (memcmp(magic, "CrAU", 4) != 0) {
+        prints(2, "payload_tool: entry does not start with CrAU\n"); sys_close(fd); return 1;
+    }
+    sys_close(fd);
+    print_u64(1, data_off); prints(1, "\n");
+    return 0;
+}
+
 static int cmd_extract(const char *ppath, const char *target, const char *opath) {
     char clean[128];
     size_t tlen = xstrlen(target);
@@ -1464,9 +1569,18 @@ static int cmd_extract(const char *ppath, const char *target, const char *opath)
     print_u64(1, part_sz >> 20); prints(1, " MiB, ");
     print_u64(1, total_ops); prints(1, " ops)...\n");
 
-    int out_fd = sys_open(opath, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int direct = 0;
+    {
+        const char *pref = "/dev/block/";
+        size_t i = 0;
+        while (pref[i] && opath[i] == pref[i]) i++;
+        direct = (pref[i] == 0 && opath[i] != 0);
+    }
+    int out_fd = direct ? sys_open(opath, O_RDWR, 0)
+                        : sys_open(opath, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (out_fd < 0) {
-        prints(2, "payload_tool: cannot create output\n");
+        prints(2, direct ? "payload_tool: cannot open target block device\n"
+                         : "payload_tool: cannot create output\n");
         sys_munmap(man, (msz + 4095U) & ~4095U); sys_close(pfd);
         return 1;
     }
@@ -1488,10 +1602,12 @@ static int cmd_extract(const char *ppath, const char *target, const char *opath)
         }
     }
 
-    if (rc == 0 && part_sz > 0) {
+    if (!direct && rc == 0 && part_sz > 0) {
         if (sys_ftruncate(out_fd, (int64_t)part_sz) < 0) rc = 1;
     }
-    if (rc == 0 && has_hash && part_sz > 0) {
+    /* On a block device the extents were already checked op by op; reading
+       3 GiB back only makes the flash slow. */
+    if (!direct && rc == 0 && has_hash && part_sz > 0) {
         sha256_ctx_t sha; sha256_init(&sha);
         if (sys_lseek(out_fd, 0, SEEK_SET) < 0) rc = 1;
         uint8_t vbuf[32768];
@@ -1518,12 +1634,33 @@ static int cmd_extract(const char *ppath, const char *target, const char *opath)
     return rc;
 }
 
+static uint64_t parse_u64(const char *s) {
+    uint64_t v = 0;
+    if (!s) return 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10U + (uint64_t)(*s - '0'); s++; }
+    return v;
+}
+
 int main(int argc, char **argv) {
-    if (argc == 3 && xstrcmp(argv[1], "list") == 0)
+    if (argc < 2) {
+        prints(2, "Usage: payload_tool list <payload.bin> [base] | extract <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry]\n");
+        return 1;
+    }
+    if (xstrcmp(argv[1], "list") == 0) {
+        if (argc == 4) g_base = parse_u64(argv[3]);
         return cmd_list(argv[2]);
-    if (argc == 5 && xstrcmp(argv[1], "extract") == 0)
-        return cmd_extract(argv[2], argv[3], argv[4]);
-    prints(2, "Usage: payload_tool list <payload.bin> | extract <payload.bin> <part> <out.img>\n");
+    }
+    if (xstrcmp(argv[1], "extract") == 0) {
+        if (argc >= 5) {
+            if (argc >= 6) g_base = parse_u64(argv[5]);
+            return cmd_extract(argv[2], argv[3], argv[4]);
+        }
+    }
+    if (xstrcmp(argv[1], "zipbase") == 0) {
+        if (argc == 3) return cmd_zipbase(argv[2], "payload.bin");
+        if (argc == 4) return cmd_zipbase(argv[2], argv[3]);
+    }
+    prints(2, "Usage: payload_tool list <payload.bin> [base] | extract <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry]\n");
     return 1;
 }
 

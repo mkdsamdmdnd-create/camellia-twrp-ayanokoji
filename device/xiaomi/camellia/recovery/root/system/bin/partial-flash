@@ -30,6 +30,11 @@ hex_at() {  # hex_at <file> <off> <len>
 	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | od -An -v -t x1 | tr -d ' \n'
 }
 
+hex_at_off() {  # hex_at_off <file> <off> <len>
+	dd if="$1" bs=4096 skip=$(( $2 / 4096 )) count=1 2>/dev/null | \
+		dd bs=1 skip=$(( $2 % 4096 )) count="$3" 2>/dev/null | od -An -v -t x1 | tr -d ' \n'
+}
+
 # 64-bit numeric helpers (Android mksh $(( )) and [ -gt ] overflow at 2 GiB)
 u64_mb() { awk -v n="${1:-0}" 'BEGIN { printf "%d", int(n / 1048576) }'; }
 u64_need_kb() { awk -v n="${1:-0}" 'BEGIN { printf "%d", int(n / 1024) + 16384 }'; }
@@ -94,12 +99,13 @@ unique_stub_name() {  # unique_stub_name <orig_entry> -> echoes unique basename.
 	echo "${n}_$base"
 }
 
-register_payload() {  # register_payload <payload_path>
+register_payload() {  # register_payload <payload_path> [base_offset]
 	ppath="$1"
+	poff="${2:-0}"
 	[ -f "$ppath" ] || die "payload.bin missing: $ppath"
-	[ "$(hex_at "$ppath" 0 4)" = "43724155" ] || die "Invalid payload.bin header (expected CrAU)"
+	[ "$(hex_at_off "$ppath" "$poff" 4)" = "43724155" ] || die "Invalid payload.bin header (expected CrAU) at offset $poff"
 
-	plist=$("$PT_BIN" list "$ppath") || die "Failed to parse payload.bin manifest"
+	plist=$("$PT_BIN" list "$ppath" "$poff") || die "Failed to parse payload.bin manifest"
 	count=0
 	: > "$STATE_DIR/entries"
 	echo "$plist" | while IFS='	' read -r pname psz pops; do
@@ -117,6 +123,7 @@ register_payload() {  # register_payload <payload_path>
 		printf 'PF_SRC=%s\n' "$SRC_FILE"
 		printf 'PF_STAGE=%s\n' "$STAGE_DIR"
 		printf 'PF_PAYLOAD=%s\n' "$ppath"
+		printf 'PF_BASE=%s\n' "$poff"
 	} > "$STATE_DIR/meta"
 	say "i:Listed $count partition images from payload.bin (none extracted yet)"
 }
@@ -148,10 +155,22 @@ handle_zip() {
 	if [ -n "$p_row" ]; then
 		p_sz=$(printf '%s' "$p_row" | cut -f1)
 		p_ent=$(printf '%s' "$p_row" | cut -f2)
+		p_mb=$(u64_mb "$p_sz")
+
+		# Store-method payload.bin: read it in place, no multi-GiB copy.
+		p_base=$("$PT_BIN" zipbase "$SRC_FILE" "$p_ent" 2>/dev/null)
+		case "$p_base" in ''|*[!0-9]*) p_base="" ;; esac
+		if [ -n "$p_base" ]; then
+			pick_stage_dir 65536
+			rm -f "$zip_list" "$parsed"
+			say "i:ZIP contains $p_ent (${p_mb} MiB) stored at offset $p_base -> reading it in place (no extraction)"
+			register_payload "$SRC_FILE" "$p_base"
+			return 0
+		fi
+
 		need_kb=$(u64_need_kb "$p_sz")
 		pick_stage_dir "$need_kb"
-		p_mb=$(u64_mb "$p_sz")
-		say "i:ZIP contains $p_ent (${p_mb} MiB) -> extracting payload.bin to $STAGE_DIR..."
+		say "i:ZIP contains $p_ent (${p_mb} MiB) compressed -> extracting payload.bin to $STAGE_DIR..."
 		unzip -oq "$SRC_FILE" -d "$STAGE_DIR" "$p_ent" || die "Failed to extract $p_ent from ZIP"
 		rm -f "$zip_list" "$parsed"
 		register_payload "$STAGE_DIR/$p_ent"
@@ -283,12 +302,14 @@ cmd_prepare() {
 load_meta() {
 	[ -f "$STATE_DIR/meta" ] || die "No active partial-flash session. Select a source file first."
 	[ -f "$STATE_DIR/entries" ] || die "Partial-flash index missing."
+	PF_BASE=0
 	while IFS='=' read -r k v; do
 		case "$k" in
 			PF_MODE)    PF_MODE="$v" ;;
 			PF_SRC)     PF_SRC="$v" ;;
 			PF_STAGE)   PF_STAGE="$v" ;;
 			PF_PAYLOAD) PF_PAYLOAD="$v" ;;
+			PF_BASE)    PF_BASE="$v" ;;
 		esac
 	done < "$STATE_DIR/meta"
 }
@@ -397,6 +418,35 @@ cmd_flash() {
 	img_path=""
 	case "$emode" in
 		payload)
+			# Write the decoded extents straight into the partition: no temp image
+			# (saves one full-size write + read per partition).
+			if [ "$vb_disable" != "1" ]; then
+				first_dev=""
+				for d in $TARGET_DEVS; do first_dev="$d"; break; done
+				fsz=$(blockdev --getsize64 "$first_dev" 2>/dev/null)
+				if [ -n "$fsz" ] && ! u64_gt "$esize" "$fsz"; then
+					unmount_target_if_busy "$first_dev"
+					blockdev --setrw "$first_dev" 2>/dev/null || true
+					mb=$(u64_mb "$esize")
+					say "i:Writing $mb MiB straight to $first_dev (payload hashes checked per op)"
+					"$PT_BIN" extract "$PF_PAYLOAD" "$eorig" "$first_dev" "$PF_BASE" \
+						|| die "Failed writing $eorig to $first_dev"
+					sync
+					blocks=$(awk -v n="$esize" 'BEGIN { printf "%d", int((n + 1048575) / 1048576) }')
+					for dev in $TARGET_DEVS; do
+						[ "$dev" = "$first_dev" ] && continue
+						unmount_target_if_busy "$dev"
+						blockdev --setrw "$dev" 2>/dev/null || true
+						say "i:Copying $first_dev -> $dev"
+						dd if="$first_dev" of="$dev" bs=1048576 count="$blocks" conv=notrunc 2>&1 \
+							|| die "Copy failed on $dev"
+						sync
+					done
+					rm -rf "$WORK_DIR"
+					say "i:Done flashing $stub -> $TARGET_DEVS"
+					exit 0
+				fi
+			fi
 			need_kb=$(u64_need_kb "$esize")
 			fk=$(dir_free_kb "$PF_STAGE")
 			if [ "$fk" = "-1" ] || u64_lt "$fk" "$need_kb"; then
@@ -405,7 +455,7 @@ cmd_flash() {
 				mkdir -p "$WORK_DIR" || die "Cannot create extract work dir in $STAGE_DIR"
 			fi
 			img_path="$WORK_DIR/${stub}"
-			"$PT_BIN" extract "$PF_PAYLOAD" "$eorig" "$img_path" \
+			"$PT_BIN" extract "$PF_PAYLOAD" "$eorig" "$img_path" "$PF_BASE" \
 				|| { rm -rf "$WORK_DIR"; die "Failed extracting $eorig from payload.bin"; }
 			;;
 		zip)
