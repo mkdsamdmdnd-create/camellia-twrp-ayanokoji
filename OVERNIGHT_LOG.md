@@ -211,3 +211,13 @@ Also format-data.sh --version (counted with 19). Host tests: sh -n/bash -n all o
 26. lpfix.sh status — read-only per-copy group report (ok-suffixed/needs-fix), writes nothing
 27. lpfix.sh --version
 Host tests: partial-flash info/check via host payload_tool rc0 (block_size=4096 partitions=1); ota-cleanup --version ok; lpfix status on synthetic super reported needs-fix with md5 unchanged, default fix then suffixed+verified, status after fix ok-suffixed. Harness 77/77 (below in commit run).
+
+### Batch 5 (changes 28-34) — twrp-tools dm-list/versions, partdoc list-targets, harness L2/L3 checks, config
+28. twrp-tools.sh dm-list — dmctl list + count (sysfs fallback)
+29. twrp-tools.sh versions — --version of every bundled camellia tool/script
+30. partdoc list-targets — machine-readable target list
+31. Harness L2: dmctl/payload_tool present+executable+aarch64 freestanding checks
+32. Harness L2: partdoc/lpmeta script presence checks
+33. Harness L3: vbmeta-flash.sh status smoke check
+34. twrp.flags: /super_image + /odm_image flashable entries; BoardConfig: --set_verification_disabled_flag (CI source)
+Host tests: tt-sh-ok, dm-list rc0 (sysfs fallback), versions lists skips correctly on host, list-targets prints 20 names. Harness: see below.

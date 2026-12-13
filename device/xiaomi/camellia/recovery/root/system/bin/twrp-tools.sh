@@ -9,6 +9,8 @@
 #   slot-info                 Print active/inactive slot and bootdevice (read-only)
 #   ota-status                Print Virtual A/B merge state byte (read-only)
 #   free-space                Print free space of storage + super gaps (read-only)
+#   dm-list                   List device-mapper devices via dmctl (read-only)
+#   versions                  Print versions of bundled camellia tools (read-only)
 PATH=/sbin:/system/bin:/system/xbin:$PATH
 export PATH
 
@@ -186,6 +188,28 @@ cmd_free_space() {
     fi
 }
 
+cmd_dm_list() {
+    if command -v dmctl >/dev/null 2>&1; then
+        dmctl list 2>&1 | while IFS= read -r l; do say "  $l"; done || true
+        c=$(dmctl count 2>/dev/null || echo '?')
+        say "dm devices: $c"
+    elif [ -e /proc/modules ]; then
+        say "dmctl not available; /sys/block dm nodes:"
+        for d in "$ROOT/sys/block/dm-"*; do [ -e "$d" ] && say "  $(basename "$d")"; done
+    else
+        say "dmctl not available"
+    fi
+}
+
+cmd_versions() {
+    for t in payload_tool dmctl dmremove; do
+        if command -v "$t" >/dev/null 2>&1; then say "ok   $t: $("$t" --version 2>/dev/null | head -n 1)"; else say "skip $t (not found)"; fi
+    done
+    for s in vbmeta-flash.sh format-data.sh partial-flash ota-cleanup lpfix.sh; do
+        if [ -x "$ROOT/system/bin/$s" ]; then say "ok   $s: $(sh "$ROOT/system/bin/$s" --version 2>/dev/null | head -n 1)"; else say "skip $s"; fi
+    done
+}
+
 cmd_disable_vbmeta() {
     arg="${1:-active}"
     cur=$(getprop ro.boot.slot_suffix 2>/dev/null)
@@ -234,7 +258,7 @@ cmd_disable_vbmeta() {
 
 : >"$LOG" 2>/dev/null
 cmd="${1:-}"
-[ -n "$cmd" ] || die "usage: twrp-tools.sh <backup-imei|export-logs|disable-vbmeta [slot]|vbmeta-status [slot]|slot-info|ota-status|free-space>"
+[ -n "$cmd" ] || die "usage: twrp-tools.sh <backup-imei|export-logs|disable-vbmeta [slot]|vbmeta-status [slot]|slot-info|ota-status|free-space|dm-list|versions>"
 shift
 case "$cmd" in
     backup-imei)    cmd_backup_imei ;;
@@ -244,5 +268,7 @@ case "$cmd" in
     slot-info)      cmd_slot_info ;;
     ota-status)     cmd_ota_status ;;
     free-space)     cmd_free_space ;;
+    dm-list)        cmd_dm_list ;;
+    versions)       cmd_versions ;;
     *) die "unknown command '$cmd'" ;;
 esac

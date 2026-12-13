@@ -17,6 +17,7 @@
 #   fix-gpt [sda|sdb|sdc|all]       Verify/repair GPT headers & backup tables
 #   emergency-snapshot              Back up GPT, super liblp & critical partitions
 #   version                         Print version and exit
+#   list-targets                    Print all supported target names (one per line)
 #
 # Targets: data, metadata, persist, protect1/protect_f, protect2/protect_s,
 #   nvdata, nvcfg, sdcard1, usb_otg, system[_a|_b], system_ext[_a|_b],
@@ -1355,5 +1356,6 @@ case "$cmd" in
     fix-gpt)           cmd_fix_gpt "${1:-all}" "${2:-safe}" ;;
     emergency-snapshot) cmd_emergency_snapshot ;;
     version|--version|-V) echo "partdoc 1.1 (camellia)" ;;
+    list-targets) printf '%s\n' data metadata persist protect1 protect2 nvdata nvcfg sdcard1 usb_otg super gpt vbmeta system_a system_b system_ext_a system_ext_b vendor_a vendor_b product_a product_b ;;
     *)                 usage ;;
 esac

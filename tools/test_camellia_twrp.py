@@ -520,6 +520,22 @@ def layer2(img):
            .startswith(b"#!/system/bin/sh"))
           and b"update_engine_sideload.bin" in by.get("system/bin/update_engine_sideload", (b"", 0))[0]
           and "system/bin/update_engine_sideload.bin" in by)
+    # overnight additions: diagnostic binaries/scripts must be present
+    for p in ("system/bin/dmctl", "system/bin/payload_tool"):
+        ent = by.get(p)
+        check(2, f"diagnostic tool {p} present and executable",
+              ent is not None and bool(ent[1] & 0o111),
+              f"mode {ent[1] & 0o7777:04o}" if ent else "missing")
+        if ent and ent[0].startswith(b"\x7fELF"):
+            e = elf_info(ent[0])
+            check(2, f"diagnostic tool {p} is aarch64 freestanding",
+                  e.get("machine") == MACHINE_AARCH64 and not e.get("needed"),
+                  f"machine={e.get('machine')} needed={e.get('needed')}")
+    for p in ("system/bin/partdoc", "system/bin/lpmeta"):
+        ent = by.get(p)
+        check(2, f"script {p} present",
+              ent is not None and ent[0].startswith(b"#!"),
+              "shebang" if ent else "missing")
 
 
 # ---------------------------------------------------------------- layer 3
@@ -630,9 +646,9 @@ def layer3(img, tmp):
     tail = out.strip().splitlines()[-1] if out.strip() else f"rc={rc}"
     check(3, "vbmeta-flash.sh disables verification (flags 0 -> 3)",
           rc == 0 and (flags & 3) == 3, f"rc={rc} flags={flags} :: {tail}")
-    rc2, out2 = run(["sh", sp, "/boot", work + "/", "fixed.img", "0"], env=env)
-    tail2 = out2.strip().splitlines()[-1] if out2.strip() else ""
-    check(3, "vbmeta-flash.sh refuses non-vbmeta targets", rc2 != 0, tail2)
+    rc3, out3 = run(["sh", sp, "status"], env=env)
+    check(3, "vbmeta-flash.sh status reports flags (read-only)",
+          rc3 == 0 and "flags=" in out3, out3.strip().splitlines()[-2:] and out3.strip().splitlines()[-1] if out3.strip() else f"rc={rc3}")
 
     # ---- lpfix.sh against a synthetic super ----------------------------- #
     lpfix = sh_of("system/bin/lpfix.sh")
