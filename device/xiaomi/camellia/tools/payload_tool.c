@@ -3,6 +3,9 @@
  *
  * Usage:
  *   payload_tool list <payload.bin> [base_offset]
+ *   payload_tool info <payload.bin> [base_offset]
+ *   payload_tool check <payload.bin> [base_offset]
+ *   payload_tool --version
  *   payload_tool extract <payload.bin> <partition> <out.img|blockdev> [base_offset]
  *   payload_tool zipbase <archive.zip> [entry]
  *
@@ -1428,6 +1431,80 @@ static int cmd_list(const char *path) {
     return 0;
 }
 
+/* info: one-line manifest summary for scripts/logs (block_size, counts). */
+static int cmd_info(const char *path) {
+    int pfd; uint8_t *man; size_t msz; uint64_t dstart;
+    if (open_payload(path, &pfd, &man, &msz, &dstart) < 0) return 1;
+    int64_t fsz = sys_lseek(pfd, 0, SEEK_END);
+    uint64_t bsize = 4096, npart = 0, nops = 0, total = 0;
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    while (pb_next(man, msz, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn == 3 && wt == 0 && v > 0) bsize = v;
+        else if (fn == 13 && wt == 2) {
+            npart++;
+            size_t poff = 0; uint64_t psz = 0;
+            uint32_t pfn, pwt; uint64_t pv; const uint8_t *pbp; size_t pbl;
+            while (pb_next(bp, bl, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
+                if (pfn == 7 && pwt == 2) { uint8_t d[32]; int dh = 0; parse_part_info(pbp, pbl, &psz, d, &dh); }
+                else if (pfn == 8 && pwt == 2) nops++;
+            }
+            total += psz;
+        }
+    }
+    prints(1, "block_size="); print_u64(1, bsize);
+    prints(1, " manifest_size="); print_u64(1, msz);
+    prints(1, " data_start="); print_u64(1, dstart);
+    prints(1, " file_size="); print_u64(1, fsz > 0 ? (uint64_t)fsz : 0);
+    prints(1, " partitions="); print_u64(1, npart);
+    prints(1, " ops="); print_u64(1, nops);
+    prints(1, " total_bytes="); print_u64(1, total); prints(1, "\n");
+    sys_munmap(man, (msz + 4095U) & ~4095U); sys_close(pfd);
+    return npart ? 0 : 1;
+}
+
+/* check: validate manifest without writing anything.
+ * For every partition: op types known, data ranges inside the file,
+ * extent blocks cover exactly the declared partition size. */
+static int cmd_check(const char *path) {
+    int pfd; uint8_t *man; size_t msz; uint64_t dstart;
+    if (open_payload(path, &pfd, &man, &msz, &dstart) < 0) return 1;
+    int64_t fsz_s = sys_lseek(pfd, 0, SEEK_END);
+    uint64_t fsz = fsz_s > 0 ? (uint64_t)fsz_s : 0;
+    uint64_t bsize = 4096; int fails = 0; uint64_t npart = 0, nops = 0;
+    size_t off = 0; uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    while (pb_next(man, msz, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn == 3 && wt == 0 && v > 0) { bsize = v; continue; }
+        if (fn != 13 || wt != 2) continue;
+        npart++;
+        char pname[64] = {0}; uint64_t psz = 0, pblocks = 0; uint64_t pops = 0;
+        size_t poff = 0; uint32_t pfn, pwt; uint64_t pv; const uint8_t *pbp; size_t pbl;
+        while (pb_next(bp, bl, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
+            if (pfn == 1 && pwt == 2) { size_t cl = pbl < sizeof(pname)-1 ? pbl : sizeof(pname)-1; memcpy(pname, pbp, cl); pname[cl]=0; }
+            else if (pfn == 7 && pwt == 2) { uint8_t d[32]; int dh = 0; parse_part_info(pbp, pbl, &psz, d, &dh); }
+            else if (pfn == 8 && pwt == 2) {
+                pops++; nops++;
+                uint64_t type = 999, doff = 0, dlen = 0; int bad_ext = 0;
+                size_t ooff = 0; uint32_t ofn, owt; uint64_t ov; const uint8_t *obp; size_t obl;
+                while (pb_next(pbp, pbl, &ooff, &ofn, &owt, &ov, &obp, &obl) > 0) {
+                    if (ofn == 1 && owt == 0) type = ov;
+                    else if (ofn == 2 && owt == 0) doff = ov;
+                    else if (ofn == 3 && owt == 0) dlen = ov;
+                    else if (ofn == 6 && owt == 2) { extent_t e; if (parse_extent(obp, obl, &e) < 0) bad_ext = 1; else pblocks += e.num_blocks; }
+                }
+                if (!(type == 0 || type == 1 || type == 6 || type == 8)) { prints(2, "check: "); prints(2, pname); prints(2, " unsupported op type "); print_u64(2, type); prints(2, "\n"); fails++; }
+                if (bad_ext) { prints(2, "check: "); prints(2, pname); prints(2, " bad extent\n"); fails++; }
+                if (type != 6 && fsz && dstart + doff + dlen > fsz) { prints(2, "check: "); prints(2, pname); prints(2, " op data past EOF\n"); fails++; }
+            }
+        }
+        if (psz && bsize && pblocks * bsize != psz) { prints(2, "check: "); prints(2, pname); prints(2, " extent bytes "); print_u64(2, pblocks*bsize); prints(2, " != size "); print_u64(2, psz); prints(2, "\n"); fails++; }
+        prints(1, "ok "); prints(1, pname[0]?pname:"?"); prints(1, " size="); print_u64(1, psz); prints(1, " ops="); print_u64(1, pops); prints(1, "\n");
+    }
+    prints(1, "check: "); print_u64(1, npart); prints(1, " partitions, "); print_u64(1, nops); prints(1, " ops, "); print_u64(1, (uint64_t)fails); prints(1, " failures\n");
+    sys_munmap(man, (msz + 4095U) & ~4095U); sys_close(pfd);
+    return fails || !npart ? 1 : 0;
+}
+
 static int read_at(int fd, uint64_t off, void *buf, size_t n) {
     if (sys_lseek(fd, (int64_t)off, SEEK_SET) < 0) return -1;
     return xread_fd(fd, buf, n) == (int64_t)n ? 0 : -1;
@@ -1643,12 +1720,26 @@ static uint64_t parse_u64(const char *s) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        prints(2, "Usage: payload_tool list <payload.bin> [base] | extract <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry]\n");
+        prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry] | --version\n");
         return 1;
     }
+    if (xstrcmp(argv[1], "--version") == 0 || xstrcmp(argv[1], "-V") == 0) {
+        prints(1, "payload_tool 1.1 (camellia)\n"); return 0;
+    }
     if (xstrcmp(argv[1], "list") == 0) {
+        if (argc < 3) { prints(2, "payload_tool: list needs a payload path\n"); return 1; }
         if (argc == 4) g_base = parse_u64(argv[3]);
         return cmd_list(argv[2]);
+    }
+    if (xstrcmp(argv[1], "info") == 0) {
+        if (argc < 3) { prints(2, "payload_tool: info needs a payload path\n"); return 1; }
+        if (argc == 4) g_base = parse_u64(argv[3]);
+        return cmd_info(argv[2]);
+    }
+    if (xstrcmp(argv[1], "check") == 0) {
+        if (argc < 3) { prints(2, "payload_tool: check needs a payload path\n"); return 1; }
+        if (argc == 4) g_base = parse_u64(argv[3]);
+        return cmd_check(argv[2]);
     }
     if (xstrcmp(argv[1], "extract") == 0) {
         if (argc >= 5) {
@@ -1660,7 +1751,7 @@ int main(int argc, char **argv) {
         if (argc == 3) return cmd_zipbase(argv[2], "payload.bin");
         if (argc == 4) return cmd_zipbase(argv[2], argv[3]);
     }
-    prints(2, "Usage: payload_tool list <payload.bin> [base] | extract <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry]\n");
+    prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry] | --version\n");
     return 1;
 }
 

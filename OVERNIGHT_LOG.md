@@ -183,3 +183,13 @@ RESULT: PASS: 77 checks, PASS on the out/...-fast.img.
 8 New: lpmeta size <part> - scriptable MiB size.
 9 New: lpmeta cow-list - lists *-cow leftovers.
 Repack: out/...-overnight.img md5 bcc53f554de23d0295afe20adf56c8e1, harness 77/77 PASS.
+
+### Batch 2 (changes 10-15) — payload_tool + dmctl diagnostics
+Host verification: payload_tool.c host-built (x86_64 syscall numbers patched in /tmp copy) on synthetic CrAU payload: info=block_size=4096 partitions=1 ops=1 total=4096 rc0, check ok boot size=4096 ops=1, 0 failures rc0, list/extract ok, --version ok. Note: my python generator first dropped varint values (test bug, fixed generator, not product code).
+10. payload_tool info <payload> — manifest summary line (block_size, manifest/data/file sizes, partitions, ops, total_bytes)
+11. payload_tool check <payload> — validate op types, data ranges within file, extent bytes == declared size; rc1 on any failure
+12. payload_tool --version / -V
+13. dmctl count — number of DM devices
+14. dmctl exists <name> — rc1 (ENXIO) when missing, prints yes when present
+15. dmctl status <name> — name/open/targets/ro/active line
+Build: make -B binaries OK (aarch64 freestanding, payload_tool 46320B, dmctl 13312B). Repack wrong-arg-syntax first try failed in repack_files.py (needs dest=src), corrected. Repacked into overnight img md5 0b64b7e0e42cc23069eee33e7c346e56, payload_tool extracted back md5 matches work/payload_tool. Harness 77/77 PASS.

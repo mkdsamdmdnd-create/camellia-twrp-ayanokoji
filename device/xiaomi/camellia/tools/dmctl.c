@@ -5,6 +5,9 @@
  *   dmctl table <name>
  *   dmctl remove <name>
  *   dmctl map <name> <rw|ro> <phys_dev:phys_start:len_sectors> ...
+ *   dmctl count
+ *   dmctl exists <name>
+ *   dmctl status <name>
  */
 #include <stdint.h>
 #ifdef __ANDROID_BUILD__
@@ -325,6 +328,43 @@ static int cmd_remove(long fd, const char *name) {
     return 0;
 }
 
+static int cmd_count(long fd, uint8_t *buf) {
+    struct dm_ioctl *dmi = (struct dm_ioctl *)buf;
+    init_dmi(dmi, IOCTL_BUF_SZ, 0);
+    long r = sys3(SYS_ioctl, fd, (long)DM_LIST_DEVICES, (long)dmi);
+    if (r < 0) return (int)(-r);
+    struct dm_name_list *nl = (struct dm_name_list *)(buf + dmi->data_start);
+    uint64_t n = 0;
+    if (!nl->dev && nl->name[0] == '\0') { write_u64(1, 0); write_str(1, "\n"); return 0; }
+    while (1) { n++; if (nl->next == 0) break; nl = (struct dm_name_list *)((uint8_t *)nl + nl->next); }
+    write_u64(1, n); write_str(1, "\n");
+    return 0;
+}
+
+static int cmd_exists(long fd, const char *name) {
+    struct dm_ioctl st;
+    init_dmi(&st, sizeof(st), name);
+    long r = sys3(SYS_ioctl, fd, (long)DM_DEV_STATUS, (long)&st);
+    if (r == -ENXIO) return 1;
+    if (r < 0) return (int)(-r);
+    write_str(1, "yes\n");
+    return 0;
+}
+
+static int cmd_status(long fd, const char *name) {
+    struct dm_ioctl st;
+    init_dmi(&st, sizeof(st), name);
+    long r = sys3(SYS_ioctl, fd, (long)DM_DEV_STATUS, (long)&st);
+    if (r < 0) return (int)(-r);
+    write_str(1, "name="); write_str(1, st.name[0] ? st.name : name);
+    write_str(1, " open="); write_u64(1, (uint64_t)(st.open_count < 0 ? 0 : st.open_count));
+    write_str(1, " targets="); write_u64(1, st.target_count);
+    write_str(1, (st.flags & DM_READONLY_FLAG) ? " ro" : " rw");
+    write_str(1, (st.flags & DM_ACTIVE_PRESENT_FLAG) ? " active" : " inactive");
+    write_str(1, "\n");
+    return 0;
+}
+
 static int cmd_map(long fd, uint8_t *buf, long argc, char **argv) {
     /* argv: map <name> <rw|ro> <dev:phys_start:len>... */
     if (argc < 5) {
@@ -482,7 +522,7 @@ static int cmd_map(long fd, uint8_t *buf, long argc, char **argv) {
 
 int dm_main(long argc, char **argv) {
     if (argc < 2) {
-        write_str(2, "usage: dmctl <list|table|map|remove|--version> ...\n");
+        write_str(2, "usage: dmctl <list|table|map|remove|count|exists|status|--version> ...\n");
         return 2;
     }
 
@@ -515,6 +555,16 @@ int dm_main(long argc, char **argv) {
         sys1(SYS_close, fd);
         return rc;
     }
+    if (str_eq(argv[1], "exists") && argc == 3) {
+        int rc = cmd_exists(fd, argv[2]);
+        sys1(SYS_close, fd);
+        return rc;
+    }
+    if (str_eq(argv[1], "status") && argc == 3) {
+        int rc = cmd_status(fd, argv[2]);
+        sys1(SYS_close, fd);
+        return rc;
+    }
 
     long mbuf = sys6(SYS_mmap, 0, IOCTL_BUF_SZ, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -526,12 +576,14 @@ int dm_main(long argc, char **argv) {
     int rc = 2;
     if (str_eq(argv[1], "list")) {
         rc = cmd_list(fd, buf);
+    } else if (str_eq(argv[1], "count")) {
+        rc = cmd_count(fd, buf);
     } else if (str_eq(argv[1], "table") && argc == 3) {
         rc = cmd_table(fd, buf, argv[2]);
     } else if (str_eq(argv[1], "map")) {
         rc = cmd_map(fd, buf, argc, argv);
     } else {
-        write_str(2, "usage: dmctl <list|table|map|remove|--version> ...\n");
+        write_str(2, "usage: dmctl <list|table|map|remove|count|exists|status|--version> ...\n");
     }
 
     sys2(SYS_munmap, (long)buf, IOCTL_BUF_SZ);
