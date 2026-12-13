@@ -11,6 +11,10 @@
 #   free-space                Print free space of storage + super gaps (read-only)
 #   dm-list                   List device-mapper devices via dmctl (read-only)
 #   versions                  Print versions of bundled camellia tools (read-only)
+#   slot-switch <a|b> [--dry-run]  Report active slot and target boot devs; with
+#                                --dry-run writes nothing. Without it, refuses
+#                                unless TT_ALLOW_SLOT_SWITCH=1 (TWRP owns slots;
+#                                this tool must never silently change them).
 PATH=/sbin:/system/bin:/system/xbin:$PATH
 export PATH
 
@@ -210,6 +214,22 @@ cmd_versions() {
     done
 }
 
+cmd_slot_switch() {
+    tgt="${1:-}"; dry="${2:-}"
+    case "$tgt" in a|_a|A) sfx=_a ;; b|_b|B) sfx=_b ;; *) die "slot-switch needs a or b" ;; esac
+    cur=$(getprop ro.boot.slot_suffix 2>/dev/null); [ -n "$cur" ] || cur=_a
+    say "active slot: $cur target: $sfx dry-run=${dry:-no}"
+    for b in boot vbmeta dtbo; do
+        dev="$BYNAME/$b$sfx"
+        if [ -e "$dev" ]; then say "present $b$sfx $dev"; else say "missing $b$sfx"; fi
+    done
+    if [ "$dry" = "--dry-run" ]; then say "dry-run: no slot change made"; return 0; fi
+    if [ "${TT_ALLOW_SLOT_SWITCH:-0}" != "1" ]; then
+        die "refusing to switch slots: TWRP owns slot selection. Re-run with --dry-run to inspect, or set TT_ALLOW_SLOT_SWITCH=1 explicitly."
+    fi
+    say "slot switch acknowledged but not performed by this script (use TWRP Reboot menu)"
+}
+
 cmd_disable_vbmeta() {
     arg="${1:-active}"
     cur=$(getprop ro.boot.slot_suffix 2>/dev/null)
@@ -258,7 +278,7 @@ cmd_disable_vbmeta() {
 
 : >"$LOG" 2>/dev/null
 cmd="${1:-}"
-[ -n "$cmd" ] || die "usage: twrp-tools.sh <backup-imei|export-logs|disable-vbmeta [slot]|vbmeta-status [slot]|slot-info|ota-status|free-space|dm-list|versions>"
+[ -n "$cmd" ] || die "usage: twrp-tools.sh <backup-imei|export-logs|disable-vbmeta [slot]|vbmeta-status [slot]|slot-info|ota-status|free-space|dm-list|versions|slot-switch <a|b> [--dry-run]>"
 shift
 case "$cmd" in
     backup-imei)    cmd_backup_imei ;;
@@ -270,5 +290,6 @@ case "$cmd" in
     free-space)     cmd_free_space ;;
     dm-list)        cmd_dm_list ;;
     versions)       cmd_versions ;;
+    slot-switch)    cmd_slot_switch "${1:-}" "${2:-}" ;;
     *) die "unknown command '$cmd'" ;;
 esac

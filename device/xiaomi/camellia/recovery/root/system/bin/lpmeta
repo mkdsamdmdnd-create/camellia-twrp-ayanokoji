@@ -28,6 +28,11 @@
 #   lpmeta fs <part>             e2fsck + resize2fs the mounted dm device
 #   lpmeta dm-args <part>        print <super>:<start>:<sectors> extent specs
 #   lpmeta check                 verify all liblp slots, checksums & overlaps
+#   lpmeta groups                list partition groups with sizes
+#   lpmeta list [substr]         list partitions, optionally filtered
+#   lpmeta size <part>           print one partition size
+#   lpmeta cow-list              list *-cow remnants in the current slot
+#   lpmeta --version
 #   lpmeta repair-meta           restore damaged primary/backup copy from twin
 #   lpmeta groups                list groups by name with max/used/free (read-only)
 #   lpmeta list [substr]         list partitions, optional substring filter (read-only)
@@ -45,6 +50,10 @@
 # re-read and re-validated before the tool exits.
 
 set -u
+
+case "${1:-}" in
+    --version|-V) echo "lpmeta 1.1 (camellia)"; exit 0 ;;
+esac
 
 TMP=/tmp/lpmeta
 mkdir -p "$TMP" || exit 1
@@ -717,6 +726,7 @@ usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 [ $# -ge 1 ] || usage
 cmd=$1; shift
 case "$cmd" in
+    --version|-V) echo "lpmeta 1.1 (camellia)"; exit 0 ;;
     info)        cmd_info ;;
     free)        cmd_free ;;
     grow)        [ $# -eq 2 ] || usage; cmd_grow "$1" "$2" ;;

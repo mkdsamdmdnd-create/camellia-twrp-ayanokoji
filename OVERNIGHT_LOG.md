@@ -221,3 +221,10 @@ Host tests: partial-flash info/check via host payload_tool rc0 (block_size=4096 
 33. Harness L3: vbmeta-flash.sh status smoke check
 34. twrp.flags: /super_image + /odm_image flashable entries; BoardConfig: --set_verification_disabled_flag (CI source)
 Host tests: tt-sh-ok, dm-list rc0 (sysfs fallback), versions lists skips correctly on host, list-targets prints 20 names. Harness: see below.
+
+### Batch 6 (changes 35-38) — lpmeta --version, twrp-tools slot-switch guard
+35. lpmeta --version/-V (early exit before super load; first attempt at dispatch tail failed because SUPER check runs first — moved to top)
+36. lpmeta usage header documents groups/list/size/cow-list/--version
+37. twrp-tools.sh slot-switch <a|b> --dry-run — reports active/target and boot dev presence, writes nothing
+38. twrp-tools.sh slot-switch without --dry-run refuses unless TT_ALLOW_SLOT_SWITCH=1; even then defers to TWRP Reboot menu (never silently changes slots)
+Host tests: lpmeta --version ok, groups still dies cleanly without super on host; slot-switch dry-run rc0, real run refuses rc1 with clear message. Harness 83/83 PASS md5 e3bd0d87dc67b4698680d85c25c09120.
