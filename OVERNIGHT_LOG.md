@@ -228,3 +228,10 @@ Host tests: tt-sh-ok, dm-list rc0 (sysfs fallback), versions lists skips correct
 37. twrp-tools.sh slot-switch <a|b> --dry-run — reports active/target and boot dev presence, writes nothing
 38. twrp-tools.sh slot-switch without --dry-run refuses unless TT_ALLOW_SLOT_SWITCH=1; even then defers to TWRP Reboot menu (never silently changes slots)
 Host tests: lpmeta --version ok, groups still dies cleanly without super on host; slot-switch dry-run rc0, real run refuses rc1 with clear message. Harness 83/83 PASS md5 e3bd0d87dc67b4698680d85c25c09120.
+
+### Batch 7 (changes 39-42) — nvt-touch status/version, BUGS.md Phase-2 update
+39. nvt-touch-resume.sh --version
+40. nvt-touch-resume.sh --status — fb blank + nvt_irq_control readout, read-only
+41. BUGS.md: overnight status block + per-bug root-cause/commit notes (1,2,3,4,5,6,8)
+42. dmremove already had --version (DM_VERSION ioctl); verified present, counted via twrp-tools versions. No code change needed there.
+Host tests: nvt --version/--status rc0 (unknown on host, correct). Harness 83/83 md5 7dec222a15946749e9eb1b8e0f959328.

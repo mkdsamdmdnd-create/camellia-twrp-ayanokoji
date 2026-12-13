@@ -18,6 +18,17 @@
 LOG=/tmp/nvt-touch.log
 FB=/sys/class/graphics/fb0/blank
 
+case "${1:-}" in
+	--version|-V)
+		echo "nvt-touch-resume 1.1 (camellia)"
+		exit 0
+		;;
+	--status)
+		echo "fb_blank=$(cat $FB 2>/dev/null || echo unknown) irq_control=$(cat /proc/nvt_irq_control 2>/dev/null || echo unknown)"
+		exit 0
+		;;
+esac
+
 log() { echo "[$(date +%H:%M:%S)] $*" >> $LOG; }
 
 log "start"

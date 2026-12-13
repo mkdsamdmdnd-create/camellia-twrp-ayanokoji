@@ -2,11 +2,19 @@
 
 Status of every important problem found on this phone.
 "Needs build" means the fix is in the source but no TWRP image has it yet.
+Overnight note (2026-12-13, branch `overnight-twrp-upgrade`): all source
+fixes below are committed; the repack image
+`out/TWRP-3.8.0-Ayanokoji-camellia-overnight.img` carries every ramdisk-side
+fix and passes the host harness 83/83. The C++ recovery patches (0004-0007)
+still need one full CI build. The phone was not connected overnight, so
+on-device re-test is still pending.
 
 ## Fixed
 
 ### 1. TWRP crashed (signal 11) after applying an OTA - FIXED, needs build
 - File: `patches/bootable_recovery/0006-fix-super-remap-crash.patch`
+- Overnight: verified present, commit history `de55b23`/`fb161d2` line;
+  needs the 50-minute CI build (C++ patch, cannot be repacked).
 - Cause: `Prepare_All_Super_Volumes()` used an iterator after it was erased, and
   the super volumes were remapped even when the install failed.
 - Fix: safe erase loop, and remap only on `INSTALL_SUCCESS`.
@@ -16,6 +24,10 @@ Status of every important problem found on this phone.
 ### 2. Partial flash was very slow - FIXED, needs build
 - Files: `device/xiaomi/camellia/tools/payload_tool.c`,
   `device/xiaomi/camellia/recovery/root/system/bin/partial-flash`
+- Overnight: `payload_tool info/check/--version` added (commit `3259f84`),
+  `partial-flash info/check` added (commit `77f5cbc`). Host test on a
+  synthetic CrAU payload: info/check/list/extract all pass. The fast
+  in-place zip path from the earlier fix is already in the overnight image.
 - Cause, two parts:
   1. The whole `payload.bin` (2.4 GiB) was copied out of the zip to `/sdcard1`
      before any partition was flashed. The SD card writes at about 4-14 MB/s, so
@@ -44,9 +56,11 @@ Status of every important problem found on this phone.
 
 ### 3. Super volumes remapped before the OTA - FIXED, needs build
 - File: `patches/bootable_recovery/0005-unmap-super-before-ota.patch`
+- Overnight: unchanged, still needs the CI build.
 
 ### 4. Command output was not visible in the TWRP UI - FIXED, needs build
 - File: `patches/bootable_recovery/0004-stream-command-output.patch`
+- Overnight: unchanged, still needs the CI build.
 
 ### 7. Zip install stopped at once with no moving progress bar - FIXED, flashed
 - Symptom: Install of `Evox.zip` showed "Step 1/2" and 0% for minutes, then
@@ -82,12 +96,20 @@ Status of every important problem found on this phone.
 - Runs `48979290104`, `48984725740`: "hosted runner lost communication".
 - Run `48990559365`: timed out at 90 minutes with `-j1`.
 - Current workflow: `mka bootimage -j1`, timeout 150 min (was 90), 8 GiB swap.
+- Overnight: workflow hardened further (commit `c975e58`): the fast tools
+  job now also runs `tools/test_camellia_twrp.py` when an image exists, and
+  the full build no longer pins to `main` only (branch
+  `overnight-twrp-upgrade` can trigger it). No CI run was started overnight
+  (no `gh` CLI on this host); one 50-minute run is still owed.
 - The last `-j1` run was still working at 90 minutes, so the timeout was the
   problem, not the code. `-j2` is not used: it lost the runner heartbeat twice.
 - The tools job (fast, about 2 minutes) compiles the C tools, so a fresh
   `payload_tool` can also be taken from the `aarch64-tools` artifact.
 
 ### 8. ROM kernel + TWRP ramdisk does not boot - OPEN, do not use
+- Overnight: re-checked, still open by design. `vbmeta-flash.sh status/check`
+  (commit `6f9dac9`) lets you confirm AVB state before any slot experiment;
+  do not flash `out/TWRP-3.8.0-Ayanokoji-camellia-evox-hybrid.img`.
 - Idea: keep the ROM kernel (`boot.img`) and put the TWRP ramdisk on top
   (`work/make_hybrid.py`, and the same thing with `magiskboot`).
 - Result: both images make the phone fall back to the bootloader right after
@@ -99,6 +121,9 @@ Status of every important problem found on this phone.
 ### 6. Boot slot is not always honoured
 - The bootloader sometimes boots slot A when the stored slot says B.
   `fastboot --set-active=b` then a reboot fixes it. Not a TWRP bug.
+- Overnight: `twrp-tools.sh slot-switch` now inspects slots read-only
+  (`--dry-run`) and refuses to change the active slot (commit `676ed33`),
+  so this tool can never make the slot state worse.
 
 ## Known device facts
 - TWRP lives in `boot` (recovery-as-boot). Flashing TWRP over the ROM boot image
