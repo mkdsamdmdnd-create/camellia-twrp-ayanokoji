@@ -6,6 +6,9 @@
 #   partial-flash prepare <src_file>
 #   partial-flash flash   <stub_img_path> <tw_flash_partition> [vbmeta_disable] [both_slots]
 #   partial-flash cleanup
+#   partial-flash info    <src_file>   (manifest summary, no staging)
+#   partial-flash check   <src_file>   (validate only, no staging)
+#   partial-flash --version
 
 PATH=/sbin:/system/bin:/system/xbin:/system/sbin:$PATH
 export PATH
@@ -41,6 +44,37 @@ u64_need_kb() { awk -v n="${1:-0}" 'BEGIN { printf "%d", int(n / 1024) + 16384 }
 u64_gt() { awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { exit !((a + 0) > (b + 0)) }'; }
 u64_lt() { awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { exit !((a + 0) < (b + 0)) }'; }
 u64_le() { awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { exit !((a + 0) <= (b + 0)) }'; }
+
+cmd_info() {  # read-only: use payload_tool directly on the source
+	src="${1:-}"
+	[ -n "$src" ] || die "info needs a source file"
+	[ -f "$src" ] || die "info: source not found: $src"
+	case "$src" in
+		*.zip)
+			base=$("$PT_BIN" zipbase "$src" payload.bin 2>/dev/null) || die "info: payload.bin not found in ZIP"
+			say "i:zip payload base=$base"
+			"$PT_BIN" info "$src" "$base" ;;
+		*.bin)
+			"$PT_BIN" info "$src" 0 ;;
+		*)
+			die "info: only .zip (payload.bin) and .bin payloads are supported" ;;
+	esac
+}
+
+cmd_check_src() {
+	src="${1:-}"
+	[ -n "$src" ] || die "check needs a source file"
+	[ -f "$src" ] || die "check: source not found: $src"
+	case "$src" in
+		*.zip)
+			base=$("$PT_BIN" zipbase "$src" payload.bin 2>/dev/null) || die "check: payload.bin not found in ZIP"
+			"$PT_BIN" check "$src" "$base" ;;
+		*.bin)
+			"$PT_BIN" check "$src" 0 ;;
+		*)
+			die "check: only .zip (payload.bin) and .bin payloads are supported" ;;
+	esac
+}
 
 cleanup_all_stages() {
 	rm -rf "$STUB_DIR" "$STATE_DIR" 2>/dev/null
@@ -567,5 +601,8 @@ case "${1:-}" in
 	prepare) cmd_prepare "${2:-}" ;;
 	flash)   cmd_flash "${2:-}" "${3:-}" "${4:-0}" "${5:-0}" ;;
 	cleanup) cleanup_all_stages ;;
-	*)       die "Usage: partial-flash prepare <src> | flash <stub> <part> [vbmeta] [both] | cleanup" ;;
+	info)    cmd_info "${2:-}" ;;
+	check)   cmd_check_src "${2:-}" ;;
+	--version|-V) say "partial-flash 1.1 (camellia)" ;;
+	*)       die "Usage: partial-flash prepare <src> | flash <stub> <part> [vbmeta] [both] | cleanup | info <src> | check <src> | --version" ;;
 esac

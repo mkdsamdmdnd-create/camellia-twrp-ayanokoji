@@ -202,3 +202,12 @@ Build: make -B binaries OK (aarch64 freestanding, payload_tool 46320B, dmctl 133
 20. injecttwrp --version (plus usage line)
 21. partdoc version/--version/-V subcommand
 Also format-data.sh --version (counted with 19). Host tests: sh -n/bash -n all ok; synthetic vbmeta status flags=0, flash path still 0->3 rc0; versions print; dry-run rc0 missing-devices reported. Harness after repack: see commit msg.
+
+### Batch 4 (changes 22-27) — partial-flash info/check, ota-cleanup dry-run, lpfix status
+22. partial-flash info <src> — payload_tool info on .bin or .zip payload, no staging
+23. partial-flash check <src> — payload_tool check, exit code propagates
+24. partial-flash --version
+25. ota-cleanup --dry-run — reports state and what would be removed, removes nothing; --version
+26. lpfix.sh status — read-only per-copy group report (ok-suffixed/needs-fix), writes nothing
+27. lpfix.sh --version
+Host tests: partial-flash info/check via host payload_tool rc0 (block_size=4096 partitions=1); ota-cleanup --version ok; lpfix status on synthetic super reported needs-fix with md5 unchanged, default fix then suffixed+verified, status after fix ok-suffixed. Harness 77/77 (below in commit run).

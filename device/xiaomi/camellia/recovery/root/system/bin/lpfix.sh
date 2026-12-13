@@ -13,11 +13,22 @@
 #
 # Idempotent: if the groups are already suffixed the script only logs and exits.
 # Set LP_SUPER=/path/to/copy to run it against a file instead of the block device.
+#
+# Subcommands:
+#   (none)      suffix groups and reseal (default, boot-time behaviour)
+#   status      read-only: report each metadata copy's group names + state
+#   --version
 
 LOG=/tmp/lpfix.log
 if ! { : >>"$LOG"; } 2>/dev/null; then LOG=/dev/null; fi
 exec >>"$LOG" 2>&1
 log() { echo "[lpfix] $*"; }
+
+LP_MODE="fix"
+case "${1:-}" in
+    status) LP_MODE="status" ;;
+    --version|-V) echo "lpfix 1.1 (camellia)"; exit 0 ;;
+esac
 
 TMP=/tmp/lpfix
 mkdir -p "$TMP"
@@ -125,6 +136,20 @@ patch_copy() {   # $1 = absolute offset, $2 = suffix, $3 = label
             *"$sfx") gidx=$(u32 "$blob" $((entry + 48))); used[$gidx]=1 ;;
         esac
     done
+
+    if [ "$LP_MODE" = "status" ]; then
+        for gidx in "${!used[@]}"; do
+            entry=$((hsz + g_off + gidx * g_es))
+            name=$(dd if="$blob" bs=1 skip="$entry" count=36 2>/dev/null | tr -d '\000')
+            case "$name" in
+                *"$sfx") st="ok-suffixed" ;;
+                default|"") st="skip" ;;
+                *) st="needs-fix" ;;
+            esac
+            log "$label: group '$name' $st"
+        done
+        return
+    fi
 
     for gidx in "${!used[@]}"; do
         entry=$((hsz + g_off + gidx * g_es))
