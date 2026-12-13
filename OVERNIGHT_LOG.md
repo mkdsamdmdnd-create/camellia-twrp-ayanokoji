@@ -235,3 +235,14 @@ Host tests: lpmeta --version ok, groups still dies cleanly without super on host
 41. BUGS.md: overnight status block + per-bug root-cause/commit notes (1,2,3,4,5,6,8)
 42. dmremove already had --version (DM_VERSION ioctl); verified present, counted via twrp-tools versions. No code change needed there.
 Host tests: nvt --version/--status rc0 (unknown on host, correct). Harness 83/83 md5 7dec222a15946749e9eb1b8e0f959328.
+
+### Batch 8 (changes 43-50) — harness L3 coverage, rescue checklist
+43. Harness L3: ota-cleanup --dry-run keeps the state file
+44. Harness L3: lpfix.sh status writes nothing (byte-identical super)
+45. Harness total now 85 checks (was 77 at Batch 1)
+46. work/rescue-checklist.sh — read-only triage (slot/vbmeta/OTA/free/DM), --short mode
+47. Initial 9 changes (Batch 1: twrp-tools vbmeta-status/slot-info/ota-status/free-space/export-logs partial-flash.log, lpmeta groups/list/size/cow-list)
+48. Batch 2 payload_tool/dmctl diagnostics (info/check/--version, count/exists/status)
+49. Batch 3-4 read-only subcommands across maintenance scripts (status/check/dry-run/version everywhere)
+50. Batch 5-7 config + slot guard + nvt status + BUGS.md Phase-2 update
+Harness after Batch 8: 85/85 PASS. Final image md5 below at report time.

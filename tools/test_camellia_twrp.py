@@ -667,6 +667,14 @@ def layer3(img, tmp):
         check(3, "lpfix.sh suffixes the super group (_a) and reseals",
               rc == 0 and gname.endswith("_a"),
               f"rc={rc} group='{gname}' :: " + (out[-300:] if rc else ""))
+        # status mode on a fresh synthetic super must write nothing
+        sup2 = make_synthetic_super(os.path.join(tmp, "super2.img"))
+        before = open(sup2, "rb").read()
+        rc2, out2 = run([shell, lp, "status"], env={"LP_SUPER": sup2, "PATH": os.environ["PATH"]})
+        after = open(sup2, "rb").read()
+        check(3, "lpfix.sh status is read-only (needs-fix, no write)",
+              rc2 == 0 and before == after,
+              f"rc={rc2} unchanged={before == after}")
 
     # ---- ota-cleanup state machine -------------------------------------- #
     oc = sh_of("system/bin/ota-cleanup")
@@ -705,6 +713,13 @@ def layer3(img, tmp):
             check(3, f"ota-cleanup state {state}",
                   rc == 0 and gone == expect_clean,
                   f"state file {'removed' if gone else 'kept'}, rc={rc}")
+            if state == 5:
+                # dry-run must report but remove nothing
+                open(st, "wb").write(struct.pack("<BB", 8, 5))
+                rc2, out2 = run(["sh", ocp, "--dry-run"], env={"PATH": stubdir + ":" + os.environ["PATH"]})
+                check(3, "ota-cleanup --dry-run removes nothing",
+                      rc2 == 0 and os.path.exists(st) and "dry-run" in out2,
+                      f"rc={rc2} kept={os.path.exists(st)}")
 
     # ---- partial-flash prepare against a synthetic OTA zip --------------- #
     pf = sh_of("system/bin/partial-flash")
