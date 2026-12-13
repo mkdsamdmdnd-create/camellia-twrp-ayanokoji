@@ -2,7 +2,7 @@ name: Build and Verify TWRP (Cloud Source + Toolkit)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, overnight-twrp-upgrade ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -30,6 +30,7 @@ jobs:
               - 'device/**'
               - 'patches/**'
               - '.github/workflows/build.yml'
+              - 'tools/**'
 
       - name: Install toolkit dependencies
         run: |
@@ -59,10 +60,19 @@ jobs:
               head -n 1 "$s" | grep -q "bash" && bash -n "$s" || sh -n "$s"
             fi
           done
-          python3 -m py_compile work/repack_twrp.py work/verify_img.py work/src/build_dmremove.py work/src/build_payload_tool.py
+          python3 -m py_compile work/repack_twrp.py work/verify_img.py work/src/build_dmremove.py work/src/build_payload_tool.py tools/test_camellia_twrp.py
           for p in patches/bootable_recovery/*.patch; do
             git apply --numstat --summary "$p"
           done
+
+      - name: Boot & runtime test harness (no phone)
+        run: |
+          IMG="out/TWRP-3.8.0-Ayanokoji-camellia-fast.img"
+          if [ -f "$IMG" ]; then
+            python3 tools/test_camellia_twrp.py "$IMG"
+          else
+            echo "No prebuilt image in the repo - harness runs after the repack below"
+          fi
 
       - name: Upload compiled AArch64 tools
         uses: actions/upload-artifact@v4
@@ -76,7 +86,7 @@ jobs:
   build-twrp-source:
     name: Full TWRP 12.1 Source Build (camellia)
     needs: tools-check
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.tools-check.outputs.build_source == 'true')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.tools-check.outputs.build_source == 'true')
     runs-on: ubuntu-22.04
     timeout-minutes: 150
 
