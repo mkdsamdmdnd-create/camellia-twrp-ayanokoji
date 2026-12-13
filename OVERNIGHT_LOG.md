@@ -171,3 +171,15 @@ RESULT: PASS: 77 checks, PASS on the out/...-fast.img.
 - Workflow now triggers on overnight-twrp-upgrade, runs harness in
   tools-check, and full source build condition no longer pins main only.
 - Commit: see git log for ci: commit.
+
+### Batch 1 (changes 1-9)
+1 New: twrp-tools vbmeta-status - host test passes.
+2 New: twrp-tools slot-info - passes.
+3 New: twrp-tools ota-status - passes (state 5 MergeCompleted).
+4 New: twrp-tools free-space - df + lpmeta free, guarded.
+5 Improvement: export-logs also copies /tmp/partial-flash.log.
+6 New: lpmeta groups - lists group max/used/free.
+7 New: lpmeta list [substr] - filtered partition listing.
+8 New: lpmeta size <part> - scriptable MiB size.
+9 New: lpmeta cow-list - lists *-cow leftovers.
+Repack: out/...-overnight.img md5 bcc53f554de23d0295afe20adf56c8e1, harness 77/77 PASS.

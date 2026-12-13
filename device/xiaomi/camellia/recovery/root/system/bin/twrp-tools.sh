@@ -5,6 +5,10 @@
 #   backup-imei               Back up NVRAM/persist/calibration partitions + SHA-256
 #   export-logs               Bundle all recovery/custom logs + dmesg/getprop/mounts
 #   disable-vbmeta <a|b|...>  Set dm-verity + AVB disable flags (0x3) on a slot's vbmeta*
+#   vbmeta-status [a|b]       Print AVB flags of vbmeta*/slot (read-only)
+#   slot-info                 Print active/inactive slot and bootdevice (read-only)
+#   ota-status                Print Virtual A/B merge state byte (read-only)
+#   free-space                Print free space of storage + super gaps (read-only)
 PATH=/sbin:/system/bin:/system/xbin:$PATH
 export PATH
 
@@ -94,7 +98,7 @@ cmd_export_logs() {
     say "Exporting logs to $dest"
     progress 10
     copied=0
-    for f in /tmp/recovery.log /tmp/format-data.log /tmp/lpfix.log /tmp/nvt-touch.log /tmp/vbmeta-flash.log /tmp/twrp-tools.log /tmp/partdoc.log; do
+    for f in /tmp/recovery.log /tmp/format-data.log /tmp/lpfix.log /tmp/nvt-touch.log /tmp/vbmeta-flash.log /tmp/twrp-tools.log /tmp/partdoc.log /tmp/partial-flash.log; do
         if [ -f "$f" ]; then
             cp -f "$f" "$dest/" && copied=$((copied + 1))
         fi
@@ -115,6 +119,71 @@ cmd_export_logs() {
     progress 90
     sync
     say "Done: exported $copied log files + system diagnostics to $dest"
+}
+
+cmd_vbmeta_status() {
+    arg="${1:-active}"
+    cur=$(getprop ro.boot.slot_suffix 2>/dev/null)
+    [ -n "$cur" ] || cur="_a"
+    case "$arg" in
+        a|_a|A) sfx="_a" ;;
+        b|_b|B) sfx="_b" ;;
+        active) sfx="$cur" ;;
+        inactive) [ "$cur" = "_a" ] && sfx="_b" || sfx="_a" ;;
+        *) die "unknown slot '$arg'" ;;
+    esac
+    say "vbmeta status slot $sfx"
+    for base in vbmeta vbmeta_system vbmeta_vendor; do
+        dev="$BYNAME/${base}${sfx}"
+        if [ ! -e "$dev" ]; then say "skip ${base}${sfx} (missing)"; continue; fi
+        hdr="/tmp/tt_vb_hdr.$$"; dd if="$dev" of="$hdr" bs=256 count=1 2>/dev/null || { say "E:cannot read ${base}${sfx}"; continue; }
+        if [ "$(hex "$hdr" 0 4)" != "41564230" ]; then say "skip ${base}${sfx} (no AVB0 magic)"; rm -f "$hdr"; continue; fi
+        flags=$((0x$(hex "$hdr" 120 4)))
+        alg=$((0x$(hex "$hdr" 28 4)))
+        rm -f "$hdr"
+        say "ok   ${base}${sfx} flags=$flags hashtree_disabled=$((flags & 1)) verification_disabled=$(((flags >> 1) & 1)) alg=$alg"
+    done
+}
+
+cmd_slot_info() {
+    cur=$(getprop ro.boot.slot_suffix 2>/dev/null); [ -n "$cur" ] || cur=_a
+    other=_b; [ "$cur" = "_b" ] && other=_a
+    say "active slot suffix: $cur"
+    say "inactive slot suffix: $other"
+    say "ro.boot.slot: $(getprop ro.boot.slot 2>/dev/null)"
+    say "sys.boot.reason: $(getprop sys.boot.reason 2>/dev/null)"
+    for s in _a _b; do
+        for b in boot vbmeta dtbo; do
+            dev="$BYNAME/$b$s"
+            if [ -e "$dev" ]; then say "present $b$s $dev"; else say "missing $b$s"; fi
+        done
+    done
+}
+
+cmd_ota_status() {
+    mnt="$ROOT/metadata"
+    state=0
+    # state file is protobuf: tag 8 (field 1 varint) then state byte
+    if [ -r "$mnt/ota/state" ]; then
+        state=$(od -An -tu1 -j1 -N1 "$mnt/ota/state" 2>/dev/null | tr -d ' \n'); [ -z "$state" ] && state=0
+    fi
+    case "$state" in
+        0) lbl=None ;; 1) lbl=Initiated ;; 2) lbl=Unverified ;; 3) lbl=Merging ;;
+        4) lbl=MergeNeedsReboot ;; 5) lbl=MergeCompleted ;; 6) lbl=MergeFailed ;; 7) lbl=Cancelled ;;
+        *) lbl=unknown ;;
+    esac
+    say "OTA state: $state ($lbl)"
+}
+
+cmd_free_space() {
+    say "Storage free space:"
+    df -k / 2>/dev/null | tail -n +2 | while read -r fs sz used avail pct mp; do say "  $mp free=${avail}KiB total=${sz}KiB"; done || true
+    for cand in "$ROOT/sdcard1" "$ROOT/data" "$ROOT/sdcard"; do
+        [ -d "$cand" ] && df -k "$cand" 2>/dev/null | tail -n +2 | while read -r fs sz used avail pct mp; do say "  $mp free=${avail}KiB"; done
+    done
+    if command -v lpmeta >/dev/null 2>&1; then
+        lpmeta free 2>&1 | while IFS= read -r l; do say "  $l"; done || true
+    fi
 }
 
 cmd_disable_vbmeta() {
@@ -165,11 +234,15 @@ cmd_disable_vbmeta() {
 
 : >"$LOG" 2>/dev/null
 cmd="${1:-}"
-[ -n "$cmd" ] || die "usage: twrp-tools.sh <backup-imei|export-logs|disable-vbmeta [slot]>"
+[ -n "$cmd" ] || die "usage: twrp-tools.sh <backup-imei|export-logs|disable-vbmeta [slot]|vbmeta-status [slot]|slot-info|ota-status|free-space>"
 shift
 case "$cmd" in
     backup-imei)    cmd_backup_imei ;;
     export-logs)    cmd_export_logs ;;
     disable-vbmeta) cmd_disable_vbmeta "${1:-active}" ;;
+    vbmeta-status)  cmd_vbmeta_status "${1:-active}" ;;
+    slot-info)      cmd_slot_info ;;
+    ota-status)     cmd_ota_status ;;
+    free-space)     cmd_free_space ;;
     *) die "unknown command '$cmd'" ;;
 esac

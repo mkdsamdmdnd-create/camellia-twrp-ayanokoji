@@ -29,6 +29,10 @@
 #   lpmeta dm-args <part>        print <super>:<start>:<sectors> extent specs
 #   lpmeta check                 verify all liblp slots, checksums & overlaps
 #   lpmeta repair-meta           restore damaged primary/backup copy from twin
+#   lpmeta groups                list groups by name with max/used/free (read-only)
+#   lpmeta list [substr]         list partitions, optional substring filter (read-only)
+#   lpmeta size <part>           print one partition size in MiB (read-only, scriptable)
+#   lpmeta cow-list              list *-cow leftovers in this slot (read-only)
 #
 # After grow/shrink/delete the dm device still has the old size: reboot into
 # recovery (or reboot to system and back) and then run `lpmeta fs <part>`.
@@ -666,6 +670,48 @@ cmd_repair_meta() {
     return 0
 }
 
+cmd_groups() {
+    load_slot "$SLOT_IDX" || die "cannot read metadata slot $SLOT_IDX"
+    local i j grp used first num k max_b free_lbl
+    printf '%-40s %10s %10s %10s\n' GROUP MAX USED FREE
+    for ((i = 0; i < G_NUM; i++)); do
+        used=$(used_group "$i")
+        max_b=$(g_max "$i")
+        if [ "$max_b" -eq 0 ]; then max_lbl="unlimited"; free_lbl="-"; else
+            max_lbl="$((max_b / 1048576))MiB"
+            free_sec=$((max_b / SECTOR - used)); [ "$free_sec" -lt 0 ] && free_sec=0
+            free_lbl="$(mm "$free_sec")MiB"
+        fi
+        printf '%-40s %10s %8sMiB %9s\n' "$(g_name "$i")" "$max_lbl" "$(mm "$used")" "$free_lbl"
+    done
+}
+
+cmd_list() {
+    local f="${1:-}" i first num j total ranges
+    load_slot "$SLOT_IDX" || die "cannot read metadata slot $SLOT_IDX"
+    for ((i = 0; i < P_NUM; i++)); do
+        n=$(p_name "$i")
+        [ -z "$f" ] || case "$n" in *"$f"*) ;; *) continue;; esac
+        first=$(p_first "$i"); num=$(p_count "$i"); total=0; ranges=""
+        for ((j = 0; j < num; j++)); do total=$((total + $(e_sectors $((first + j))))); ranges="$ranges $(mm "$(e_start $((first + j)))")M+$(mm "$(e_sectors $((first + j)))")M"; done
+        printf '%-18s %8sMiB %s extents:%s\n' "$n" "$(mm "$total")" "$num" "${ranges:- none}"
+    done
+}
+
+cmd_size() {
+    local i
+    require_writable
+    i=$(find_part "$1") || die "no partition '$1' in slot $SLOT_IDX"
+    echo "$(mm "$(part_cur_sectors "$i")")"
+}
+
+cmd_cow_list() {
+    load_slot "$SLOT_IDX" || die "cannot read metadata slot $SLOT_IDX"
+    local found=0 i n
+    for ((i = 0; i < P_NUM; i++)); do n=$(p_name "$i"); case "$n" in *"-cow") printf 'cow-remnant %s\n' "$n"; found=1;; esac; done
+    [ "$found" = 1 ] || echo "no *-cow partitions in slot $SLOT_IDX"
+}
+
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 
 [ $# -ge 1 ] || usage
@@ -681,6 +727,10 @@ case "$cmd" in
     fs)          [ $# -eq 1 ] || usage; cmd_fs "$1" ;;
     dm-args)     [ $# -eq 1 ] || usage; cmd_dm_args "$1" ;;
     check)       cmd_check ;;
+    groups)      cmd_groups ;;
+    list)        cmd_list "${1:-}" ;;
+    size)        [ $# -eq 1 ] || usage; cmd_size "$1" ;;
+    cow-list)    cmd_cow_list ;;
     repair-meta) cmd_repair_meta ;;
     *)           usage ;;
 esac
