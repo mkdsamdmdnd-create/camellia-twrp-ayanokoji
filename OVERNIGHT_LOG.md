@@ -166,3 +166,8 @@ RESULT: PASS: 77 checks, PASS on the out/...-fast.img.
 - Found while writing the harness: in make_synthetic_super the partition
   entry must carry group index 0, and the metadata header must be written
   as the file bytes 0PLA, which od -tx4 reads as 30414c50.
+
+### CI fix (Bug 5)
+- Workflow now triggers on overnight-twrp-upgrade, runs harness in
+  tools-check, and full source build condition no longer pins main only.
+- Commit: see git log for ci: commit.
