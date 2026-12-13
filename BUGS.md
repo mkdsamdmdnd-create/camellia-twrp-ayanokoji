@@ -32,6 +32,11 @@ Status of every important problem found on this phone.
   - "Flash to both slots" writes the first slot and then copies it with `dd`.
 - Expected: one read of the payload instead of three writes plus a read.
   The `dd` copy is still used only for the second slot.
+- Tested with a CPU emulator on the PC (no phone needed):
+  `payload_tool zipbase work/evox.zip` returns `3901` (the real offset), and
+  `payload_tool extract work/evox.zip boot /tmp/boot_test.img 3901` makes a
+  file with the same md5 as the known-good boot image
+  (`532b9f9d09fe5006022c3635415eae58`). The on-device timing is not measured yet.
 
 ### 3. Super volumes remapped before the OTA - FIXED, needs build
 - File: `patches/bootable_recovery/0005-unmap-super-before-ota.patch`
