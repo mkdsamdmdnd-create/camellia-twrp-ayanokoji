@@ -87,16 +87,28 @@ Status of every important problem found on this phone.
 - The tools job (fast, about 2 minutes) compiles the C tools, so a fresh
   `payload_tool` can also be taken from the `aarch64-tools` artifact.
 
+### 8. ROM kernel + TWRP ramdisk does not boot - OPEN, do not use
+- Idea: keep the ROM kernel (`boot.img`) and put the TWRP ramdisk on top
+  (`work/make_hybrid.py`, and the same thing with `magiskboot`).
+- Result: both images make the phone fall back to the bootloader right after
+  the reboot. The plain TWRP image (own kernel) boots fine on both slots.
+- So the phone cannot have Android and TWRP in `boot` at the same time.
+  Recovery lives in `boot` here. Flash `boot.img` to the active slot to boot
+  EvolutionX; flash the TWRP image to boot TWRP.
+
 ### 6. Boot slot is not always honoured
 - The bootloader sometimes boots slot A when the stored slot says B.
   `fastboot --set-active=b` then a reboot fixes it. Not a TWRP bug.
 
 ## Known device facts
 - TWRP lives in `boot` (recovery-as-boot). Flashing TWRP over the ROM boot image
-  removes the ROM kernel.
-- Slot B holds EvolutionX 16. `boot_b` currently holds the ROM kernel with the
-  TWRP ramdisk injected with `magiskboot`.
-- `/vendor` and `/system_root` mount only while slot B is active.
+  removes the ROM kernel, so that slot boots TWRP and not Android.
+- Both `boot_a` and `boot_b` hold the TWRP image
+  `out/TWRP-3.8.0-Ayanokoji-camellia-fast.img`
+  (md5 `e4decaff68e98e333d44fb77d7032621`). TWRP boots from slot A and slot B.
+- EvolutionX 16 (`BP4A.251205.006`) is installed in super: `/dev/block/mapper/
+  system_a` reads that build id. The super metadata describes the `*_a`
+  partitions in both metadata slots.
 
 ## The build command
 
