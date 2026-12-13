@@ -32,6 +32,11 @@ Status of every important problem found on this phone.
   - "Flash to both slots" writes the first slot and then copies it with `dd`.
 - Expected: one read of the payload instead of three writes plus a read.
   The `dd` copy is still used only for the second slot.
+- No 50-minute build needed for this fix. Both changed files are in the
+  recovery ramdisk, so `work/repack_files.py` puts them into the current
+  image: `out/TWRP-3.8.0-Ayanokoji-camellia-fast.img`
+  (md5 `90b5a684ff0f70b61d561e3d4a19c11e`, 64 MiB). Kernel, dtb and cmdline are
+  the same. Only the ramdisk, its SHA-1 id and the AVB footer changed.
 - Tested with a CPU emulator on the PC (no phone needed):
   `payload_tool zipbase work/evox.zip` returns `3901` (the real offset), and
   `payload_tool extract work/evox.zip boot /tmp/boot_test.img 3901` makes a
