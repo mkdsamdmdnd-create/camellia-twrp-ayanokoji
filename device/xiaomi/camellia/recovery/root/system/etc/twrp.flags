@@ -20,7 +20,7 @@
 
 /odm_image		emmc		/dev/block/mapper/odm			flags=display="ODM Image";backup=1;flashimg=1;slotselect
 
-/super_image		emmc		/dev/block/by-name/super			flags=display="Super Image";backup=1;flashimg=1
+/super_image		emmc		/dev/block/by-name/super			flags=display="Super Image";backup=1;flashimg=1;wipeingui=0
 /system_image		emmc		/dev/block/mapper/system			flags=display="System Image";backup=1;flashimg=1;slotselect
 /system_ext_image	emmc		/dev/block/mapper/system_ext			flags=display="System_EXT Image";backup=1;flashimg=1;slotselect
 /vendor_image		emmc		/dev/block/mapper/vendor			flags=display="Vendor Image";backup=1;flashimg=1;slotselect

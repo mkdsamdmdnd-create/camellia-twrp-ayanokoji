@@ -417,8 +417,8 @@ def layer2(img):
     check(2, "no raw emmc partition wrongly marked slotselect in fstab",
           "/boot" in [r[1] for r in frows], ", ".join(non_slot))
     # super is handled by TWRP itself, not declared twice
-    check(2, "no /super entry in twrp.flags (TWRP owns super)",
-          "/super" not in flags_t)
+    check(2, "no /super mount entry in twrp.flags (TWRP owns super)",
+          not any(l.split()[:1] == ["/super"] for l in flags_t.splitlines()))
     check(2, "no /vendor block-device override in twrp.flags",
           not any(l.split()[:1] == ["/vendor"] for l in flags_t.splitlines()))
     for mnt in ("/system_image", "/system_ext_image", "/vendor_image", "/product_image"):
