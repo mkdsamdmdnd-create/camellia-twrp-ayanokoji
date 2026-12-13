@@ -61,6 +61,48 @@ hex() {  # hex <file> <offset> <len> -> lowercase hex, no spaces
 	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | od -An -v -t x1 | tr -d ' \n'
 }
 
+# -------------------------------------------------------------- subcommands --
+# No arguments or argv[1]=status: read-only report on the current vbmeta
+# partitions (flags + decoded bits). Needs VB_SLOT or on-device getprop.
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
+	say "i:vbmeta-flash 1.1 (camellia)"
+	exit 0
+fi
+
+slot_pre="${VB_SLOT:-$(getprop ro.boot.slot_suffix 2>/dev/null)}"
+if [ -z "$slot_pre" ]; then
+	slot_pre=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null | sed -n 's/^androidboot\.slot_suffix=//p' | head -n 1)
+fi
+
+if [ -z "${1:-}" ] || [ "$1" = "status" ]; then
+	for nm in vbmeta vbmeta_system vbmeta_vendor; do
+		dev=""
+		if [ -n "$slot_pre" ] && [ -e "$BYNAME/$nm$slot_pre" ]; then
+			dev="$BYNAME/$nm$slot_pre"
+		elif [ -e "$BYNAME/$nm" ]; then
+			dev="$BYNAME/$nm"
+		fi
+		if [ -z "$dev" ]; then
+			say "i:$nm: not present"
+			continue
+		fi
+		mg="$(hex "$dev" 0 4)"; fl=$((0x$(hex "$dev" 120 4)))
+		say "i:$nm flags=$fl hashtree_disabled=$((fl & 1)) verification_disabled=$(((fl >> 1) & 1)) magic=$mg"
+	done
+	exit 0
+fi
+
+if [ "${1:-}" = "check" ]; then
+	img="${2:-}"
+	[ -n "$img" ] || die "check needs an image path"
+	[ -f "$img" ] || die "check: image not found: $img"
+	mg="$(hex "$img" 0 4)"
+	[ "$mg" = "41564230" ] || die "check: not an AVB vbmeta image (magic $mg)"
+	fl=$((0x$(hex "$img" 120 4)))
+	say "i:check $img alg=$((0x$(hex "$img" 28 4))) flags=$fl hashtree_disabled=$((fl & 1)) verification_disabled=$(((fl >> 1) & 1)) verified=$(( (fl & 3) == 0 ? 1 : 0 ))"
+	exit 0
+fi
+
 # ---------------------------------------------------------------- arguments --
 target="${1:-}"
 dir="${2:-}"

@@ -16,6 +16,7 @@
 #   rebuild-journal <target>        Strip and recreate a corrupt ext4 journal
 #   fix-gpt [sda|sdb|sdc|all]       Verify/repair GPT headers & backup tables
 #   emergency-snapshot              Back up GPT, super liblp & critical partitions
+#   version                         Print version and exit
 #
 # Targets: data, metadata, persist, protect1/protect_f, protect2/protect_s,
 #   nvdata, nvcfg, sdcard1, usb_otg, system[_a|_b], system_ext[_a|_b],
@@ -1353,5 +1354,6 @@ case "$cmd" in
     rebuild-journal)   [ $# -ge 1 ] || usage; cmd_rebuild_journal "$1" ;;
     fix-gpt)           cmd_fix_gpt "${1:-all}" "${2:-safe}" ;;
     emergency-snapshot) cmd_emergency_snapshot ;;
+    version|--version|-V) echo "partdoc 1.1 (camellia)" ;;
     *)                 usage ;;
 esac

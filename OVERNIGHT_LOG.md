@@ -193,3 +193,12 @@ Host verification: payload_tool.c host-built (x86_64 syscall numbers patched in 
 14. dmctl exists <name> — rc1 (ENXIO) when missing, prints yes when present
 15. dmctl status <name> — name/open/targets/ro/active line
 Build: make -B binaries OK (aarch64 freestanding, payload_tool 46320B, dmctl 13312B). Repack wrong-arg-syntax first try failed in repack_files.py (needs dest=src), corrected. Repacked into overnight img md5 0b64b7e0e42cc23069eee33e7c346e56, payload_tool extracted back md5 matches work/payload_tool. Harness 77/77 PASS.
+
+### Batch 3 (changes 16-21) — script read-only subcommands + versions
+16. vbmeta-flash.sh status — flags/magic per vbmeta partition (read-only)
+17. vbmeta-flash.sh check <img> — validate AVB magic, report alg/flags/decoded bits
+18. vbmeta-flash.sh --version
+19. format-data.sh dry-run — report userdata/metadata presence+size, mounted state, writes nothing
+20. injecttwrp --version (plus usage line)
+21. partdoc version/--version/-V subcommand
+Also format-data.sh --version (counted with 19). Host tests: sh -n/bash -n all ok; synthetic vbmeta status flags=0, flash path still 0->3 rc0; versions print; dry-run rc0 missing-devices reported. Harness after repack: see commit msg.

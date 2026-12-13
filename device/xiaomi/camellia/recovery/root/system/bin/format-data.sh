@@ -32,6 +32,32 @@ run_logged() {
 
 say "=== format-data start ==="
 
+# Read-only subcommands --------------------------------------------------------
+case "${1:-}" in
+    --version|-V)
+        say "format-data 1.1 (camellia)"
+        exit 0
+        ;;
+    dry-run|check)
+        # Report what would be formatted without touching anything.
+        for dev in /dev/block/by-name/userdata /dev/block/by-name/metadata; do
+            if [ -e "$dev" ]; then
+                real=$(readlink -f "$dev" 2>/dev/null); [ -n "$real" ] || real="$dev"
+                sz=$(blockdev --getsize64 "$dev" 2>/dev/null || echo '?')
+                say "i:present $dev -> $real size_bytes=$sz"
+            else
+                say "i:missing $dev"
+            fi
+        done
+        for mp in userdata metadata; do
+            if grep -q " $mp " /proc/mounts 2>/dev/null || grep -q "/$mp " /proc/mounts 2>/dev/null; then
+                say "i:mounted /$mp"
+            fi
+        done
+        exit 0
+        ;;
+esac
+
 USERDATA=/dev/block/by-name/userdata
 METADATA=/dev/block/by-name/metadata
 

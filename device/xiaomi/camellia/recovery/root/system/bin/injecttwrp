@@ -2,6 +2,10 @@
 # Reimplementation of TWRP's injecttwrp using magiskboot.
 # Invocation (as called by TWRP):
 #   injecttwrp --dump <ramdisk_out> <boot_out> --flash [bd=<backup_dir>]
+#   injecttwrp --version          print version and exit
+case "${1:-}" in
+  --version|-V) echo "injecttwrp 1.1 (camellia)"; exit 0 ;;
+esac
 dump=""
 out=""
 flash=0
@@ -24,7 +28,7 @@ while [ "$i" -le "$#" ]; do
   i=$((i+1))
 done
 if [ -z "$dump" ] || [ -z "$out" ]; then
-  echo "injecttwrp: usage: --dump <ramdisk_out> <boot_out> --flash [bd=dir]" >&2
+  echo "injecttwrp: usage: --dump <ramdisk_out> <boot_out> --flash [bd=dir] | --version" >&2
   exit 1
 fi
 
