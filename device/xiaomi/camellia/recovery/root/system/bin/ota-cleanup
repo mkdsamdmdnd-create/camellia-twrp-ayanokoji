@@ -1,0 +1,67 @@
+#!/system/bin/sh
+# ota-cleanup - drop a stale Virtual A/B merge before update_engine starts.
+#
+# A merge that finishes while recovery is running is marked MergeCompleted
+# (state 5) in /metadata/ota/state, and its *_cow extents stay in super.
+# update_engine then refuses every new update with
+#   "An update is already in progress, cannot begin a new update"
+# and super has no free space left for a new snapshot.
+#
+# Once the merge is complete those leftovers are dead weight: the merged
+# data already lives in the base partitions. Drop them, and clear the state
+# file so update_engine sees a clean device (state None).
+#
+# Only state 0 (none) and 5 (merge completed) are cleaned. Every other
+# state means an update is still in flight (1 initiated, 2 unverified,
+# 3 merging, 4 merge needs reboot), so the script does nothing.
+
+METADATA=/dev/block/by-name/metadata
+MNT=/metadata
+PARTS="system system_ext vendor product odm"
+
+mounted_by_us=0
+if ! mountpoint -q "$MNT"; then
+	mkdir -p "$MNT"
+	if ! mount -t ext4 -o rw "$METADATA" "$MNT"; then
+		echo "ota-cleanup: cannot mount metadata, skipping"
+		exit 0
+	fi
+	mounted_by_us=1
+fi
+
+state=0
+if [ -f "$MNT/ota/state" ]; then
+	state=$(od -An -tu1 -j1 -N1 "$MNT/ota/state" 2>/dev/null | tr -d ' \n')
+	[ -z "$state" ] && state=0
+fi
+
+if [ "$state" != "0" ] && [ "$state" != "5" ]; then
+	echo "ota-cleanup: update state $state, leave it to update_engine"
+	sync
+	[ "$mounted_by_us" = "1" ] && umount "$MNT" 2>/dev/null
+	exit 0
+fi
+
+# The active metadata slot only holds the current slot's cow partitions,
+# so try both suffixes and ignore the ones that are not there.
+for s in a b; do
+	for p in $PARTS; do
+		if partdmctl remove "$p-$s-cow" >/dev/null 2>&1; then
+			echo "ota-cleanup: removed dm device $p-$s-cow"
+		fi
+		if lpmeta delete "$p-$s-cow" >/dev/null 2>&1; then
+			echo "ota-cleanup: freed $p-$s-cow in super"
+		fi
+	done
+done
+
+rm -f "$MNT/ota/state" "$MNT/ota/snapshot-boot"
+rm -rf "$MNT/ota/snapshots"
+mkdir -p "$MNT/ota/snapshots"
+chown system:system "$MNT/ota" "$MNT/ota/snapshots" 2>/dev/null
+chmod 770 "$MNT/ota" "$MNT/ota/snapshots" 2>/dev/null
+echo "ota-cleanup: cleared stale snapshot state"
+
+sync
+[ "$mounted_by_us" = "1" ] && umount "$MNT" 2>/dev/null
+exit 0

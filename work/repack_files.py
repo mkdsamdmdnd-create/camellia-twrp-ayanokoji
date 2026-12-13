@@ -71,9 +71,13 @@ def main():
     content = {name: cpio[doff:doff + filesz]
                for name, start, doff, end, hdr, filesz in entries}
 
+    added = {}
     for k, blob in repl.items():
         if k not in content:
-            sys.exit(f"ramdisk has no {k}")
+            # A path that is not there yet gets a new root-owned 0755 entry.
+            print(f"add {k}: {len(blob):,} bytes")
+            added[k] = blob
+            continue
         print(f"replace {k}: {len(content[k]):,} -> {len(blob):,} bytes")
         content[k] = blob
 
@@ -95,16 +99,26 @@ def main():
 
     buf = bytearray()
     done = set()
+    wrote_added = False
     for name, start, doff, end, hdr, filesz in entries:
+        if name == "TRAILER!!!" and not wrote_added:
+            # New entries must come before the cpio trailer.
+            for k, blob in added.items():
+                buf += rt.newc_entry(k, blob, 0o100755)
+            wrote_added = True
         if name in repl or (name == sha_name and sha_name in content):
             buf += rt.render(name, hdr, content[name])
             done.add(name)
         else:
             buf += cpio[start:end]
-    missing = (set(repl) | {sha_name}) - done
+    if added and not wrote_added:
+        sys.exit("internal error: no cpio trailer to insert before")
+    missing = (set(repl) - set(added) | {sha_name}) - done
     if missing:
         sys.exit(f"internal error: not replaced: {sorted(missing)}")
     print(f"replaced: {sorted(done)}")
+    if added:
+        print(f"added: {sorted(added)}")
 
     new_gz = gzip.compress(bytes(buf), 9)
     hdr = bytearray(d[:page])

@@ -1,0 +1,16 @@
+diff --git a/twrpinstall/twinstall.cpp b/twrpinstall/twinstall.cpp
+--- a/twrpinstall/twinstall.cpp
++++ b/twrpinstall/twinstall.cpp
+@@ -340,6 +340,12 @@
+ 			// update_engine needs the dm names system_a, system_a-cow, ...
+ 			// for the snapshot. Release TWRP's maps first.
+ 			PartitionManager.Unmap_Super_Devices_For_OTA();
++			// A merge that finished while recovery was running is marked
++			// MergeCompleted (state 5) and keeps its *_cow extents in super.
++			// update_engine then refuses every new update ("An update is
++			// already in progress") and super has no free space left. Drop
++			// that dead state before the update starts.
++			TWFunc::Exec_Cmd("/system/bin/ota-cleanup", false);
+ 			ret_val = Run_Update_Binary(path, wipe_cache, AB_OTA_ZIP_TYPE);
+ 			umount("/system/bin/sh");
+ 			unlink("/tmp/sh");

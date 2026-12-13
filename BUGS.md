@@ -33,10 +33,9 @@ Status of every important problem found on this phone.
 - Expected: one read of the payload instead of three writes plus a read.
   The `dd` copy is still used only for the second slot.
 - No 50-minute build needed for this fix. Both changed files are in the
-  recovery ramdisk, so `work/repack_files.py` puts them into the current
-  image: `out/TWRP-3.8.0-Ayanokoji-camellia-fast.img`
-  (md5 `90b5a684ff0f70b61d561e3d4a19c11e`, 64 MiB). Kernel, dtb and cmdline are
-  the same. Only the ramdisk, its SHA-1 id and the AVB footer changed.
+  recovery ramdisk, so `work/repack_files.py` puts them into the image.
+  Kernel, dtb and cmdline stay the same; only the ramdisk, its SHA-1 id and
+  the AVB footer change.
 - Tested with a CPU emulator on the PC (no phone needed):
   `payload_tool zipbase work/evox.zip` returns `3901` (the real offset), and
   `payload_tool extract work/evox.zip boot /tmp/boot_test.img 3901` makes a
@@ -48,6 +47,34 @@ Status of every important problem found on this phone.
 
 ### 4. Command output was not visible in the TWRP UI - FIXED, needs build
 - File: `patches/bootable_recovery/0004-stream-command-output.patch`
+
+### 7. Zip install stopped at once with no moving progress bar - FIXED, flashed
+- Symptom: Install of `Evox.zip` showed "Step 1/2" and 0% for minutes, then
+  `Error applying update: 7 (ErrorCode::kInstallDeviceOpenError)`.
+- Cause: a leftover Virtual A/B merge of slot A, left by an earlier OTA that
+  never booted Android. Two things block a new update after that merge:
+  1. `libsnapshot` cannot clean up in recovery, so it writes state
+     `MergeCompleted` (5) to `/metadata/ota/state`. Then
+     `SnapshotManager::BeginUpdate()` refuses every update:
+     "An update is already in progress, cannot begin a new update".
+     The 7 silent minutes are `CleanupPreviousUpdateAction` finishing that
+     old merge. It reports no progress to TWRP, so the bar does not move.
+  2. The old `*_a-cow` extents stay in super's metadata and take
+     3197 MiB, so super had 0 MiB free for a new snapshot.
+- Fix: `/system/bin/ota-cleanup` (in the ramdisk) unmaps and deletes the
+  leftover `*-cow` partitions with `partdmctl`/`lpmeta`, and removes
+  `/metadata/ota/state` and the snapshot files. It does this only when the
+  state is 0 (none) or 5 (merge completed), so it never breaks a running
+  update. `update_engine_sideload` is now a small wrapper script that runs
+  `ota-cleanup` and then `exec`s `/system/bin/update_engine_sideload.bin`.
+- Source fix for the next build:
+  `patches/bootable_recovery/0007-clear-stale-snapshot-state.patch` calls the
+  same script before `Run_Update_Binary`. Then the wrapper is not needed.
+- Tested on the phone: after the cleanup, the same `Evox.zip` installed with
+  exit code 0 ("Step 1/2 Step 2/2", about 11 minutes), slot B holds the new
+  ROM with its own `*_b-cow` and the phone booted EvolutionX.
+- Image: `out/TWRP-3.8.0-Ayanokoji-camellia-fast.img`
+  (md5 `e4decaff68e98e333d44fb77d7032621`).
 
 ## Open
 

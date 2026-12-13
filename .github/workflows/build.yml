@@ -53,6 +53,7 @@ jobs:
                    device/xiaomi/camellia/recovery/root/system/bin/injecttwrp \
                    device/xiaomi/camellia/recovery/root/system/bin/lpmeta \
                    device/xiaomi/camellia/recovery/root/system/bin/partdoc \
+                   device/xiaomi/camellia/recovery/root/system/bin/ota-cleanup \
                    device/xiaomi/camellia/recovery/root/system/bin/partial-flash; do
             if [ -f "$s" ]; then
               head -n 1 "$s" | grep -q "bash" && bash -n "$s" || sh -n "$s"
