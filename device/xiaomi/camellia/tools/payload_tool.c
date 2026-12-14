@@ -6,8 +6,15 @@
  *   payload_tool info <payload.bin> [base_offset]
  *   payload_tool check <payload.bin> [base_offset]
  *   payload_tool --version
- *   payload_tool extract <payload.bin> <partition> <out.img|blockdev> [base_offset]
+ *   payload_tool extract [-j N] <payload.bin> <partition> <out.img|blockdev> [base_offset]
  *   payload_tool zipbase <archive.zip> [entry]
+ *
+ * extract runs up to 8 worker processes (clone(SIGCHLD) == fork) over
+ * independent full-OTA operations.  Every worker reads with pread64 and
+ * writes with pwrite64, so no worker changes a shared file offset and no
+ * decompressor state is shared.  Default is 4 workers; -j 1 is serial.
+ * Ops run in parallel only when ALL of them are full-OTA ops (REPLACE,
+ * REPLACE_BZ, REPLACE_XZ, ZERO, DISCARD) with no source/delta fields.
  *
  * base_offset lets the payload live inside a ZIP (stored, uncompressed), so no
  * 2 GiB copy to disk is needed.  When <out> is a /dev/block/ node the extents
@@ -26,20 +33,30 @@
 #ifdef __ANDROID_BUILD__
 #include <errno.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 /* ---------------- Syscall / freestanding primitives ---------------- */
 
-#define SYS_ftruncate 46
-#define SYS_openat    56
-#define SYS_close     57
-#define SYS_lseek     62
-#define SYS_read      63
-#define SYS_write     64
-#define SYS_exit      93
-#define SYS_munmap    215
-#define SYS_mmap      222
+#define SYS_ftruncate  46
+#define SYS_openat     56
+#define SYS_close      57
+#define SYS_lseek      62
+#define SYS_read       63
+#define SYS_write      64
+#define SYS_pread64    67
+#define SYS_pwrite64   68
+#define SYS_exit       93
+#define SYS_exit_group 94
+#define SYS_munmap     215
+#define SYS_clone      220
+#define SYS_mmap       222
+#define SYS_wait4      260
+
+#define SIGCHLD 17
+#define DEFAULT_JOBS 4
+#define MAX_JOBS 8
 
 #define AT_FDCWD   (-100)
 #define O_RDONLY   0
@@ -95,6 +112,49 @@ static inline int64_t sys_write(int fd, const void *buf, size_t n) {
 }
 static inline int sys_ftruncate(int fd, int64_t sz) {
     return (int)sc6(SYS_ftruncate, fd, sz, 0, 0, 0, 0);
+}
+static inline int64_t sys_pread(int fd, void *buf, size_t n, uint64_t off) {
+#ifdef __ANDROID_BUILD__
+    long r = (long)pread(fd, buf, n, (off_t)off);
+    return r < 0 ? (int64_t)(-errno) : (int64_t)r;
+#else
+    return sc6(SYS_pread64, fd, (int64_t)buf, (int64_t)n, (int64_t)off, 0, 0);
+#endif
+}
+static inline int64_t sys_pwrite(int fd, const void *buf, size_t n, uint64_t off) {
+#ifdef __ANDROID_BUILD__
+    long r = (long)pwrite(fd, buf, n, (off_t)off);
+    return r < 0 ? (int64_t)(-errno) : (int64_t)r;
+#else
+    return sc6(SYS_pwrite64, fd, (int64_t)buf, (int64_t)n, (int64_t)off, 0, 0);
+#endif
+}
+/* clone(SIGCHLD, NULL) is fork(): isolated address space, own decoder state. */
+static inline int64_t sys_clone(uint64_t flags, void *stack) {
+#ifdef __ANDROID_BUILD__
+    (void)flags;
+    (void)stack;
+    long p = (long)fork();
+    return p < 0 ? (int64_t)(-errno) : (int64_t)p;
+#else
+    return sc6(SYS_clone, (int64_t)flags, (int64_t)stack, 0, 0, 0, 0);
+#endif
+}
+static inline int64_t sys_wait4(int64_t pid, int *status, int opts) {
+#ifdef __ANDROID_BUILD__
+    long r = (long)waitpid((int)pid, status, opts);
+    return r < 0 ? (int64_t)(-errno) : (int64_t)r;
+#else
+    return sc6(SYS_wait4, pid, (int64_t)status, opts, 0, 0, 0);
+#endif
+}
+__attribute__((noreturn)) static inline void sys_exit_group(int code) {
+#ifdef __ANDROID_BUILD__
+    _exit(code);
+#else
+    sc6(SYS_exit_group, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+#endif
 }
 static inline void *sys_mmap(size_t len) {
     int64_t r = sc6(SYS_mmap, 0, (int64_t)len, PROT_READ | PROT_WRITE,
@@ -183,6 +243,32 @@ static int64_t xread_fd(int fd, void *buf, size_t n) {
         off += (size_t)r;
     }
     return (int64_t)off;
+}
+
+/* Offset-explicit I/O: safe when several processes share one open file. */
+static int64_t xpread_fd(int fd, void *buf, size_t n, uint64_t off) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        int64_t r = sys_pread(fd, p + got, n - got, off + (uint64_t)got);
+        if (r == -4) continue;
+        if (r < 0) return -1;
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (int64_t)got;
+}
+
+static int64_t xpwrite_fd(int fd, const void *buf, size_t n, uint64_t off) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t put = 0;
+    while (put < n) {
+        int64_t w = sys_pwrite(fd, p + put, n - put, off + (uint64_t)put);
+        if (w == -4) continue;
+        if (w <= 0) return -1;
+        put += (size_t)w;
+    }
+    return (int64_t)put;
 }
 
 static void prints(int fd, const char *s) { xwrite_fd(fd, s, xstrlen(s)); }
@@ -345,14 +431,14 @@ static int slice_init(slice_in_t *in, int fd, uint64_t off, uint64_t len, int ha
     in->buf_len = 0;
     in->hash_in = hash_in;
     if (hash_in) sha256_init(&in->sha);
-    return sys_lseek(fd, (int64_t)off, SEEK_SET) < 0 ? -1 : 0;
+    return 0;   /* reads are pread64: the shared file offset is never used */
 }
 
 static int slice_refill(slice_in_t *in) {
     if (in->pos >= in->len) return 0;
     uint64_t rem = in->len - in->pos;
     size_t want = rem > SLICE_BUF_SZ ? SLICE_BUF_SZ : (size_t)rem;
-    int64_t r = xread_fd(in->fd, in->buf, want);
+    int64_t r = xpread_fd(in->fd, in->buf, want, in->base_off + in->pos);
     if (r <= 0) return -1;
     if (in->hash_in) sha256_update(&in->sha, in->buf, (size_t)r);
     in->buf_pos = 0;
@@ -414,8 +500,8 @@ typedef struct {
 
 static int sink_flush(ext_sink_t *s) {
     if (s->wpos == 0) return 0;
-    if (sys_lseek(s->out_fd, (int64_t)s->wbase, SEEK_SET) < 0) return -1;
-    if (xwrite_fd(s->out_fd, s->wbuf, s->wpos) < 0) return -1;
+    /* pwrite64 at an explicit offset: workers never move the shared offset. */
+    if (xpwrite_fd(s->out_fd, s->wbuf, s->wpos, s->wbase) < 0) return -1;
     s->wpos = 0;
     return 0;
 }
@@ -1336,8 +1422,8 @@ static int run_op(int pfd, uint64_t dstart, uint64_t bsize, uint64_t part_sz,
     ext_sink_t sink;
     if (sink_init(&sink, out_fd, bsize, part_sz, exts, n_exts) < 0) return fail_msg("sink_init");
 
-    if (type == 6) {
-        /* ZERO */
+    if (type == 6 || type == 7) {
+        /* ZERO (6) and DISCARD (7): the extents carry no data. */
         static const uint8_t ZBUF[4096] = {0};
         for (uint32_t i = 0; i < n_exts; i++) {
             uint64_t bytes = exts[i].num_blocks * bsize;
@@ -1492,7 +1578,7 @@ static int cmd_check(const char *path) {
                     else if (ofn == 3 && owt == 0) dlen = ov;
                     else if (ofn == 6 && owt == 2) { extent_t e; if (parse_extent(obp, obl, &e) < 0) bad_ext = 1; else pblocks += e.num_blocks; }
                 }
-                if (!(type == 0 || type == 1 || type == 6 || type == 8)) { prints(2, "check: "); prints(2, pname); prints(2, " unsupported op type "); print_u64(2, type); prints(2, "\n"); fails++; }
+                if (!(type == 0 || type == 1 || type == 6 || type == 7 || type == 8)) { prints(2, "check: "); prints(2, pname); prints(2, " unsupported op type "); print_u64(2, type); prints(2, "\n"); fails++; }
                 if (bad_ext) { prints(2, "check: "); prints(2, pname); prints(2, " bad extent\n"); fails++; }
                 if (type != 6 && fsz && dstart + doff + dlen > fsz) { prints(2, "check: "); prints(2, pname); prints(2, " op data past EOF\n"); fails++; }
             }
@@ -1598,7 +1684,85 @@ static int cmd_zipbase(const char *zpath, const char *entry) {
     return 0;
 }
 
-static int cmd_extract(const char *ppath, const char *target, const char *opath) {
+/* ---------------- Parallel extract helpers ---------------- */
+
+typedef struct {
+    const uint8_t *op;
+    size_t len;
+} op_ref_t;
+
+/* True only when every op is an independent full-OTA op: no source hash
+ * (field 7) and no source extents/length (fields 9, 10) are present. */
+static int ops_parallel_safe(const uint8_t *found, size_t found_len) {
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    int seen = 0;
+    while (pb_next(found, found_len, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn != 8 || wt != 2) continue;
+        seen++;
+        size_t ooff = 0;
+        uint32_t ofn, owt; uint64_t ov; const uint8_t *obp; size_t obl;
+        int type_ok = 0;
+        while (pb_next(bp, bl, &ooff, &ofn, &owt, &ov, &obp, &obl) > 0) {
+            if (ofn == 1 && owt == 0) {
+                type_ok = (ov == 0 || ov == 1 || ov == 6 || ov == 7 || ov == 8);
+            } else if (ofn == 7 || ofn == 9 || ofn == 10) {
+                return 0;   /* delta / source dependency */
+            }
+        }
+        if (!type_ok) return 0;
+    }
+    return seen > 0;
+}
+
+static size_t put_str(char *b, size_t cap, size_t i, const char *s) {
+    while (*s && i + 1 < cap) b[i++] = *s++;
+    return i;
+}
+
+static size_t put_u64(char *b, size_t cap, size_t i, uint64_t v) {
+    char t[24];
+    size_t n = 0;
+    if (v == 0) t[n++] = '0';
+    while (v) { t[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0 && i + 1 < cap) b[i++] = t[--n];
+    return i;
+}
+
+/* Progress goes out as one write() per line: no interleaved partial prints. */
+static void print_progress(int worker, int njobs, uint32_t done, uint32_t nops) {
+    char b[128];
+    size_t p = 0;
+    p = put_str(b, sizeof(b), p, "  progress: ");
+    if (njobs > 1) {
+        p = put_str(b, sizeof(b), p, "w");
+        p = put_u64(b, sizeof(b), p, (uint64_t)worker);
+        p = put_str(b, sizeof(b), p, " ");
+    }
+    p = put_u64(b, sizeof(b), p, (uint64_t)done);
+    p = put_str(b, sizeof(b), p, "/");
+    p = put_u64(b, sizeof(b), p, (uint64_t)nops);
+    p = put_str(b, sizeof(b), p, "\n");
+    xwrite_fd(1, b, p);
+}
+
+/* Run every op where index % njobs == worker.  Returns -1 on the first error. */
+static int run_ops(int pfd, uint64_t dstart, uint64_t bsize, uint64_t part_sz,
+                   int out_fd, const op_ref_t *ops, uint32_t nops,
+                   int worker, int njobs) {
+    uint32_t done = 0;
+    for (uint32_t i = 0; i < nops; i++) {
+        if (njobs > 1 && (int)(i % (uint32_t)njobs) != worker) continue;
+        if (run_op(pfd, dstart, bsize, part_sz, out_fd, ops[i].op, ops[i].len) < 0) return -1;
+        done++;
+        if (nops > 32 && (done % 32 == 0 || (njobs == 1 && done == nops))) {
+            print_progress(worker, njobs, done, nops);
+        }
+    }
+    return 0;
+}
+
+static int cmd_extract(const char *ppath, const char *target, const char *opath, int jobs) {
     char clean[128];
     size_t tlen = xstrlen(target);
     if (tlen == 0 || tlen >= sizeof(clean)) return 1;
@@ -1663,25 +1827,76 @@ static int cmd_extract(const char *ppath, const char *target, const char *opath)
     }
 
     int rc = 0;
-    uint64_t done_ops = 0;
-    poff = 0;
-    while (pb_next(found, found_len, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
-        if (pfn == 8 && pwt == 2) {
-            if (run_op(pfd, dstart, bsize, part_sz ? part_sz : ~0ULL, out_fd, pbp, pbl) < 0) {
-                prints(2, "payload_tool: op decode failed\n");
-                rc = 1; break;
-            }
-            done_ops++;
-            if (total_ops > 32 && (done_ops % 32 == 0 || done_ops == total_ops)) {
-                prints(1, "  progress: "); print_u64(1, done_ops);
-                prints(1, "/"); print_u64(1, total_ops); prints(1, "\n");
+    if (jobs < 1) jobs = 1;
+    if (jobs > MAX_JOBS) jobs = MAX_JOBS;
+    if (total_ops < 4) jobs = 1;
+    if (jobs > 1 && !ops_parallel_safe(found, found_len)) jobs = 1;
+
+    /* Regular files: set the final size first, so parallel pwrite64 calls
+       to non-overlapping extents never race on EOF growth. */
+    if (!direct && part_sz > 0) {
+        if (sys_ftruncate(out_fd, (int64_t)part_sz) < 0) rc = 1;
+    }
+
+    op_ref_t *ops = NULL;
+    uint32_t nops = 0;
+    size_t ops_cap = 0;
+    if (rc == 0 && total_ops > 0) {
+        ops_cap = ((size_t)total_ops * sizeof(op_ref_t) + 4095U) & ~(size_t)4095U;
+        ops = (op_ref_t *)sys_mmap(ops_cap);
+        if (!ops) { prints(2, "payload_tool: mmap ops\n"); rc = 1; }
+    }
+    if (rc == 0 && ops) {
+        poff = 0;
+        while (pb_next(found, found_len, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
+            if (pfn == 8 && pwt == 2 && nops < (uint32_t)total_ops) {
+                ops[nops].op = pbp;
+                ops[nops].len = pbl;
+                nops++;
             }
         }
     }
 
-    if (!direct && rc == 0 && part_sz > 0) {
-        if (sys_ftruncate(out_fd, (int64_t)part_sz) < 0) rc = 1;
+    uint64_t sink_part = part_sz ? part_sz : ~0ULL;
+
+    if (rc == 0 && nops > 0 && jobs <= 1) {
+        if (run_ops(pfd, dstart, bsize, sink_part, out_fd, ops, nops, 0, 1) < 0) {
+            prints(2, "payload_tool: op decode failed\n");
+            rc = 1;
+        }
+    } else if (rc == 0 && nops > 0) {
+        prints(1, "  parallel: "); print_u64(1, (uint64_t)jobs);
+        prints(1, " workers, "); print_u64(1, (uint64_t)nops); prints(1, " ops\n");
+        int pids[MAX_JOBS];
+        int spawned = 0;
+        for (int w = 0; w < jobs; w++) {
+            int64_t pid = sys_clone(SIGCHLD, NULL);
+            if (pid == 0) {
+                int bad = run_ops(pfd, dstart, bsize, sink_part, out_fd,
+                                  ops, nops, w, jobs) < 0;
+                sys_exit_group(bad ? 1 : 0);
+            }
+            if (pid < 0) {
+                prints(2, "payload_tool: clone failed\n");
+                rc = 1;
+                break;
+            }
+            pids[spawned++] = (int)pid;
+        }
+        for (int i = 0; i < spawned; i++) {
+            int st = 0;
+            int64_t r;
+            do { r = sys_wait4(pids[i], &st, 0); } while (r == -4);
+            if (r < 0) { rc = 1; continue; }
+            if ((st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0) rc = 1;
+        }
+        if (rc == 0) {
+            prints(1, "  done: "); print_u64(1, (uint64_t)nops); prints(1, " ops\n");
+        } else {
+            prints(2, "payload_tool: worker failed\n");
+        }
     }
+    if (ops) sys_munmap(ops, ops_cap);
     /* On a block device the extents were already checked op by op; reading
        3 GiB back only makes the flash slow. */
     if (!direct && rc == 0 && has_hash && part_sz > 0) {
@@ -1720,11 +1935,11 @@ static uint64_t parse_u64(const char *s) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry] | --version\n");
+        prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract [-j N] <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry] | --version\n");
         return 1;
     }
     if (xstrcmp(argv[1], "--version") == 0 || xstrcmp(argv[1], "-V") == 0) {
-        prints(1, "payload_tool 1.1 (camellia)\n"); return 0;
+        prints(1, "payload_tool 1.2 (camellia)\n"); return 0;
     }
     if (xstrcmp(argv[1], "list") == 0) {
         if (argc < 3) { prints(2, "payload_tool: list needs a payload path\n"); return 1; }
@@ -1742,16 +1957,24 @@ int main(int argc, char **argv) {
         return cmd_check(argv[2]);
     }
     if (xstrcmp(argv[1], "extract") == 0) {
-        if (argc >= 5) {
-            if (argc >= 6) g_base = parse_u64(argv[5]);
-            return cmd_extract(argv[2], argv[3], argv[4]);
+        int i = 2;
+        int jobs = DEFAULT_JOBS;
+        if (i + 1 < argc && xstrcmp(argv[i], "-j") == 0) {
+            jobs = (int)parse_u64(argv[i + 1]);
+            if (jobs < 1) jobs = 1;
+            if (jobs > MAX_JOBS) jobs = MAX_JOBS;
+            i += 2;
+        }
+        if (argc - i >= 3) {
+            if (argc - i >= 4) g_base = parse_u64(argv[i + 3]);
+            return cmd_extract(argv[i], argv[i + 1], argv[i + 2], jobs);
         }
     }
     if (xstrcmp(argv[1], "zipbase") == 0) {
         if (argc == 3) return cmd_zipbase(argv[2], "payload.bin");
         if (argc == 4) return cmd_zipbase(argv[2], argv[3]);
     }
-    prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry] | --version\n");
+    prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract [-j N] <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry] | --version\n");
     return 1;
 }
 
