@@ -184,8 +184,16 @@ cmd_ota_status() {
 cmd_free_space() {
     say "Storage free space:"
     df -k / 2>/dev/null | tail -n +2 | while read -r fs sz used avail pct mp; do say "  $mp free=${avail}KiB total=${sz}KiB"; done || true
+    seen_mp=" "
     for cand in "$ROOT/sdcard1" "$ROOT/data" "$ROOT/sdcard"; do
-        [ -d "$cand" ] && df -k "$cand" 2>/dev/null | tail -n +2 | while read -r fs sz used avail pct mp; do say "  $mp free=${avail}KiB"; done
+        [ -d "$cand" ] || continue
+        line=$(df -k "$cand" 2>/dev/null | tail -n +2 | head -n 1) || continue
+        [ -n "$line" ] || continue
+        set -- $line
+        avail="$4"; mp="$6"
+        case "$seen_mp" in *" $mp "*) continue ;; esac
+        seen_mp="${seen_mp}${mp} "
+        say "  $mp free=${avail}KiB"
     done
     if command -v lpmeta >/dev/null 2>&1; then
         lpmeta free 2>&1 | while IFS= read -r l; do say "  $l"; done || true

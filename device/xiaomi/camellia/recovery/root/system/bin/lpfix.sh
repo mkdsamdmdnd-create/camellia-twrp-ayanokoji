@@ -21,7 +21,10 @@
 
 LOG=/tmp/lpfix.log
 if ! { : >>"$LOG"; } 2>/dev/null; then LOG=/dev/null; fi
-exec >>"$LOG" 2>&1
+case "${1:-}" in
+    status|--version|-V) ;;
+    *) exec >>"$LOG" 2>&1 ;;
+esac
 log() { echo "[lpfix] $*"; }
 
 LP_MODE="fix"

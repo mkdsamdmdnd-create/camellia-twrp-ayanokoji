@@ -30,6 +30,13 @@ run_logged() {
     return $rc
 }
 
+case "${1:-}" in
+    --version|-V)
+        echo "format-data 1.1 (camellia)"
+        exit 0
+        ;;
+esac
+
 say "=== format-data start ==="
 
 # Read-only subcommands --------------------------------------------------------

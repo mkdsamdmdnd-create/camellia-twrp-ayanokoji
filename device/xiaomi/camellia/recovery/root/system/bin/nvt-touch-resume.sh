@@ -24,7 +24,7 @@ case "${1:-}" in
 		exit 0
 		;;
 	--status)
-		echo "fb_blank=$(cat $FB 2>/dev/null || echo unknown) irq_control=$(cat /proc/nvt_irq_control 2>/dev/null || echo unknown)"
+		fb_val=$(cat "$FB" 2>/dev/null); [ -n "$fb_val" ] || { bl=$(cat /sys/class/leds/lcd-backlight/brightness 2>/dev/null); [ -n "$bl" ] && { [ "$bl" = "0" ] && fb_val="1(bl=0)" || fb_val="0(bl=$bl)"; } || fb_val="unknown"; }; irq_val=$(cat /proc/nvt_irq_control 2>/dev/null); [ -n "$irq_val" ] || irq_val="unknown"; echo "fb_blank=$fb_val irq_control=$irq_val"
 		exit 0
 		;;
 esac
