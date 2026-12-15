@@ -496,6 +496,10 @@ typedef struct {
     uint8_t wbuf[65536];
     uint32_t wpos;
     uint64_t wbase;
+    uint8_t *cap_buf;
+    uint32_t cap_alloc;
+    uint32_t cap_len;
+    int cap_on;
 } ext_sink_t;
 
 static int sink_flush(ext_sink_t *s) {
@@ -520,6 +524,10 @@ static int sink_init(ext_sink_t *s, int out_fd, uint64_t block_size, uint64_t pa
     s->blk_check_id = 0;
     s->wpos = 0;
     s->wbase = s->ext_file_off;
+    s->cap_buf = NULL;
+    s->cap_alloc = 0;
+    s->cap_len = 0;
+    s->cap_on = 0;
     return 0;
 }
 
@@ -530,7 +538,28 @@ static void sink_begin_check(ext_sink_t *s, uint32_t check_id) {
     if (check_id == 10) sha256_init(&s->blk_sha);
 }
 
+static int sink_cap_append(ext_sink_t *s, const uint8_t *data, size_t n) {
+    if (s->cap_len + (uint64_t)n > (uint64_t)s->cap_alloc) {
+        size_t newcap = s->cap_alloc ? (size_t)s->cap_alloc : (4U << 20);
+        while (newcap < (size_t)s->cap_len + n) {
+            if (newcap > (1U << 30)) return -1;
+            newcap <<= 1;
+        }
+        newcap = (newcap + 4095U) & ~(size_t)4095U;
+        uint8_t *nb = (uint8_t *)sys_mmap(newcap);
+        if (!nb) return -1;
+        if (s->cap_buf && s->cap_len) memcpy(nb, s->cap_buf, s->cap_len);
+        if (s->cap_buf) sys_munmap(s->cap_buf, (size_t)s->cap_alloc);
+        s->cap_buf = nb;
+        s->cap_alloc = (uint32_t)newcap;
+    }
+    if (n) memcpy(s->cap_buf + s->cap_len, data, n);
+    s->cap_len += (uint32_t)n;
+    return 0;
+}
+
 static int sink_write(ext_sink_t *s, const uint8_t *data, size_t n) {
+    if (s->cap_on) return sink_cap_append(s, data, n);
     if (s->blk_check_id == 1) s->blk_crc32 = crc32_le(s->blk_crc32, data, n);
     else if (s->blk_check_id == 4) s->blk_crc64 = crc64_le(s->blk_crc64, data, n);
     else if (s->blk_check_id == 10) sha256_update(&s->blk_sha, data, n);
@@ -931,6 +960,28 @@ static int xz_vli_stream(slice_in_t *in, uint64_t *val) {
     }
 }
 
+static void bcj_armthumb_decode(uint8_t *buf, size_t size) {
+    if (size < 4) return;
+    size_t end = size - 4;
+    size_t i;
+    for (i = 0; i <= end; i += 2) {
+        if ((buf[i + 1] & 0xF8U) == 0xF0U && (buf[i + 3] & 0xF8U) == 0xF8U) {
+            uint32_t src = (((uint32_t)buf[i + 1] & 7U) << 19)
+                | ((uint32_t)buf[i] << 11)
+                | (((uint32_t)buf[i + 3] & 7U) << 8)
+                | (uint32_t)buf[i + 2];
+            src <<= 1;
+            uint32_t dest = src - ((uint32_t)i + 4U);
+            dest >>= 1;
+            buf[i + 1] = (uint8_t)(0xF0U | ((dest >> 19) & 7U));
+            buf[i]     = (uint8_t)(dest >> 11);
+            buf[i + 3] = (uint8_t)(0xF8U | ((dest >> 8) & 7U));
+            buf[i + 2] = (uint8_t)(dest);
+            i += 2;
+        }
+    }
+}
+
 static int xz_decode_stream(slice_in_t *in, ext_sink_t *sink) {
     uint8_t shdr[12];
     if (slice_read(in, shdr, 12) < 0) return fail_msg("xz shdr read");
@@ -976,7 +1027,7 @@ static int xz_decode_stream(slice_in_t *in, ext_sink_t *sink) {
 
         uint8_t bflags = bh[1];
         uint32_t nfilt = (bflags & 3U) + 1U;
-        if (nfilt != 1) { fail_msg("xz nfilt!=1"); goto out; }
+        if (nfilt > 2) { fail_msg("xz nfilt>2"); goto out; }
         size_t boff = 2;
         uint64_t tmp;
         if ((bflags & 0x40) && xz_vli_mem(bh, bh_sz - 4, &boff, &tmp) < 0) { fail_msg("xz cs vli"); goto out; }
@@ -984,7 +1035,19 @@ static int xz_decode_stream(slice_in_t *in, ext_sink_t *sink) {
         uint64_t fid = 0, fpsz = 0;
         if (xz_vli_mem(bh, bh_sz - 4, &boff, &fid) < 0 ||
             xz_vli_mem(bh, bh_sz - 4, &boff, &fpsz) < 0) { fail_msg("xz fvli"); goto out; }
-        if (fid != 0x21 || fpsz != 1 || boff >= bh_sz - 4) { fail_msg("xz filter!=lzma2"); goto out; }
+        int bcj = 0;
+        if (fid == 0x08) {
+            /* BCJ ARM-Thumb (props size 0) followed by LZMA2. */
+            if (nfilt != 2 || fpsz != 0) { fail_msg("xz armthumb chain"); goto out; }
+            uint64_t fid2 = 0, fpsz2 = 0;
+            if (xz_vli_mem(bh, bh_sz - 4, &boff, &fid2) < 0 ||
+                xz_vli_mem(bh, bh_sz - 4, &boff, &fpsz2) < 0) { fail_msg("xz fvli2"); goto out; }
+            if (fid2 != 0x21 || fpsz2 != 1 || boff >= bh_sz - 4) { fail_msg("xz filter2!=lzma2"); goto out; }
+            bcj = 8;
+            fid = fid2; fpsz = fpsz2;
+        } else if (nfilt != 1 || fid != 0x21 || fpsz != 1 || boff >= bh_sz - 4) {
+            fail_msg("xz filter!=lzma2"); goto out;
+        }
 
         uint8_t dprop = bh[boff] & 0x3f;
         if (dprop > 40) { fail_msg("xz dprop"); goto out; }
@@ -1002,7 +1065,14 @@ static int xz_decode_stream(slice_in_t *in, ext_sink_t *sink) {
 
         uint64_t cstart = slice_consumed(in);
         sink_begin_check(sink, check_id);
+        if (bcj) { sink->cap_on = 1; sink->cap_len = 0; }
         if (lzma2_decode_block(dec, in, sink) < 0) goto out;
+        if (bcj) {
+            sink->cap_on = 0;
+            bcj_armthumb_decode(sink->cap_buf, sink->cap_len);
+            if (sink_write(sink, sink->cap_buf, sink->cap_len) < 0) { fail_msg("xz bcj write"); goto out; }
+            sink->cap_len = 0;
+        }
         uint64_t clen = slice_consumed(in) - cstart;
         while ((clen & 3U) != 0) {
             uint8_t pad;
@@ -1024,6 +1094,8 @@ static int xz_decode_stream(slice_in_t *in, ext_sink_t *sink) {
     }
 
 out:
+    sink->cap_on = 0;
+    if (sink->cap_buf) { sys_munmap(sink->cap_buf, (size_t)sink->cap_alloc); sink->cap_buf = NULL; sink->cap_alloc = 0; sink->cap_len = 0; }
     if (dict) sys_munmap(dict, dict_cap);
     sys_munmap(dec, sizeof(lzma2_dec_t));
     return rc;
@@ -1603,8 +1675,8 @@ static int name_matches(const char *nm, size_t nlen, const char *entry) {
     return 0;
 }
 
-/* Find where a stored entry's data starts inside a ZIP.  Prints the offset. */
-static int cmd_zipbase(const char *zpath, const char *entry) {
+/* Find where a stored entry's data starts inside a ZIP. */
+static int zip_entry_offset(const char *zpath, const char *entry, uint64_t *out_off) {
     int fd = sys_open(zpath, O_RDONLY, 0);
     if (fd < 0) return fail_msg("cannot open archive");
     int64_t fsz = sys_lseek(fd, 0, SEEK_END);
@@ -1680,7 +1752,15 @@ static int cmd_zipbase(const char *zpath, const char *entry) {
         prints(2, "payload_tool: entry does not start with CrAU\n"); sys_close(fd); return 1;
     }
     sys_close(fd);
-    print_u64(1, data_off); prints(1, "\n");
+    *out_off = data_off;
+    return 0;
+}
+
+static int cmd_zipbase(const char *zpath, const char *entry) {
+    uint64_t off = 0;
+    int rc = zip_entry_offset(zpath, entry, &off);
+    if (rc != 0) return rc;
+    print_u64(1, off); prints(1, "\n");
     return 0;
 }
 
@@ -1926,6 +2006,688 @@ static int cmd_extract(const char *ppath, const char *target, const char *opath,
     return rc;
 }
 
+/* ---------------- A/B slot control + direct block-device flashing ---------------- */
+
+#define SYS_sync   81
+#define SYS_execve 221
+
+static uint64_t parse_u64(const char *s);
+
+#define FLASH_JOBS 6
+#define MAX_FLASH_PARTS 32
+#define MAX_EXTENTS_OUT 16
+
+typedef struct {
+    uint32_t n;
+    uint64_t start[MAX_EXTENTS_OUT];
+    uint64_t sectors[MAX_EXTENTS_OUT];
+    uint64_t total;
+} ext_list_t;
+
+typedef struct {
+    char name[64];
+    uint64_t size;
+    uint64_t ops;
+    uint8_t hash[32];
+    int has_hash;
+    int full;
+} flash_part_t;
+
+static void sync_all(void) { sc6(SYS_sync, 0, 0, 0, 0, 0, 0); }
+
+static int64_t sys_execve(const char *path, char *const argv[], char *const envp[]) {
+    return sc6(SYS_execve, (int64_t)path, (int64_t)argv, (int64_t)envp, 0, 0, 0);
+}
+
+/* Run a program without a shell and wait for it.  Returns its exit code. */
+static int run_prog(char *const argv[], char *const envp[]) {
+    int64_t pid = sys_clone(SIGCHLD, NULL);
+    if (pid == 0) {
+        sys_execve(argv[0], argv, envp);
+        sys_exit(127);
+    }
+    if (pid < 0) return -1;
+    int st = 0;
+    int64_t r;
+    do { r = sys_wait4(pid, &st, 0); } while (r == -4);
+    if (r < 0) return -1;
+    if ((st & 0x7f) != 0) return -1;
+    return (st >> 8) & 0xff;
+}
+
+static int starts_with(const char *s, const char *p) {
+    while (*p) { if (*s != *p) return 0; s++; p++; }
+    return 1;
+}
+
+static int ends_with(const char *s, const char *p) {
+    size_t l = xstrlen(s), m = xstrlen(p);
+    return l >= m && memcmp(s + l - m, p, m) == 0;
+}
+
+static void path_join(char *out, size_t cap, const char *a, const char *b) {
+    size_t i = 0;
+    while (a[i] && i + 1 < cap) { out[i] = a[i]; i++; }
+    size_t j = 0;
+    while (b[j] && i + 1 < cap) out[i++] = b[j++];
+    out[i] = 0;
+}
+
+static void u64_to_str(char *out, uint64_t v) {
+    char t[24];
+    int n = 0, i = 0;
+    if (v == 0) { out[0] = '0'; out[1] = 0; return; }
+    while (v) { t[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n) out[i++] = t[--n];
+    out[i] = 0;
+}
+
+/* Size of a file or block device. */
+static int dev_bytes(const char *p, uint64_t *out) {
+    int fd = sys_open(p, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    int64_t r = sys_lseek(fd, 0, SEEK_END);
+    sys_close(fd);
+    if (r < 0) return -1;
+    *out = (uint64_t)r;
+    return 0;
+}
+
+/* Monotonic milliseconds from /proc/uptime (no clock syscall numbers). */
+static uint64_t uptime_ms(void) {
+    int fd = sys_open("/proc/uptime", O_RDONLY, 0);
+    if (fd < 0) return 0;
+    char b[64];
+    int64_t n = xread_fd(fd, b, sizeof(b) - 1);
+    sys_close(fd);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    uint64_t s = 0, frac = 0, div = 1;
+    int i = 0;
+    while (b[i] >= '0' && b[i] <= '9') { s = s * 10U + (uint64_t)(b[i] - '0'); i++; }
+    if (b[i] == '.') {
+        i++;
+        while (b[i] >= '0' && b[i] <= '9' && div < 1000) {
+            frac = frac * 10U + (uint64_t)(b[i] - '0'); div *= 10U; i++;
+        }
+        while (div < 1000) { frac *= 10U; div *= 10U; }
+    }
+    return s * 1000ULL + frac;
+}
+
+/* The slot this recovery booted from, read from the kernel command line. */
+static int active_slot(void) {
+    int fd = sys_open("/proc/cmdline", O_RDONLY, 0);
+    if (fd < 0) return 0;
+    char b[2048];
+    int64_t n = xread_fd(fd, b, sizeof(b) - 1);
+    sys_close(fd);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    const char *k = "androidboot.slot_suffix=";
+    size_t kl = xstrlen(k);
+    for (int64_t i = 0; i + (int64_t)kl + 1 < n; i++) {
+        if (memcmp(b + i, k, kl) == 0) {
+            if (b[i + (int64_t)kl] == '_' && b[i + (int64_t)kl + 1] == 'b') return 1;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* True when dev is the device field of a /proc/mounts line. */
+static int is_mounted_dev(const char *dev) {
+    int fd = sys_open("/proc/mounts", O_RDONLY, 0);
+    if (fd < 0) return 0;
+    uint8_t buf[16384];
+    int64_t n = xread_fd(fd, buf, sizeof(buf) - 1);
+    sys_close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    size_t dl = xstrlen(dev);
+    for (int64_t i = 0; i + (int64_t)dl <= n; i++) {
+        if (memcmp(buf + i, dev, dl) == 0 && (i == 0 || buf[i - 1] == '\n')) return 1;
+    }
+    return 0;
+}
+
+/* Read one partition's extents from a liblp metadata slot of super. */
+static int super_lookup(int mslot, const char *name, ext_list_t *out) {
+    int fd = sys_open("/dev/block/by-name/super", O_RDONLY, 0);
+    if (fd < 0) return -1;
+    uint8_t geo[4096];
+    if (xpread_fd(fd, geo, sizeof(geo), 4096) != (int64_t)sizeof(geo) ||
+        le32(geo) != 0x616c4467U) {
+        sys_close(fd);
+        return -1;
+    }
+    uint64_t msz = le32(geo + 40);
+    uint32_t nslots = le32(geo + 44);
+    if (msz < 4096 || msz > (32ULL << 20) || nslots < 1 || (uint32_t)mslot >= nslots) {
+        sys_close(fd);
+        return -1;
+    }
+    uint64_t off = 12288ULL + msz * (uint64_t)mslot;
+    uint8_t hdr[4096];
+    if (xpread_fd(fd, hdr, sizeof(hdr), off) != (int64_t)sizeof(hdr) ||
+        le32(hdr) != 0x414c5030U) {
+        sys_close(fd);
+        return -1;
+    }
+    uint32_t hsz = le32(hdr + 8), tsz = le32(hdr + 44);
+    if (hsz > 4096 || tsz == 0 || tsz > (4U << 20)) { sys_close(fd); return -1; }
+    size_t cap = ((size_t)hsz + tsz + 4095U) & ~(size_t)4095U;
+    uint8_t *b = (uint8_t *)sys_mmap(cap);
+    if (!b) { sys_close(fd); return -1; }
+    int rc = -1;
+    if (xpread_fd(fd, b, (size_t)hsz + tsz, off) != (int64_t)(hsz + tsz)) goto out;
+    {
+        uint32_t poff = le32(b + 80), pnum = le32(b + 84), pes = le32(b + 88);
+        uint32_t eoff = le32(b + 92), ecnt = le32(b + 96), ees = le32(b + 100);
+        if (pes < 52 || ees < 24) goto out;
+        if (poff + (uint64_t)pnum * pes > tsz || eoff + (uint64_t)ecnt * ees > tsz) goto out;
+        size_t nl = xstrlen(name);
+        for (uint32_t i = 0; i < pnum; i++) {
+            const uint8_t *p = b + hsz + poff + (size_t)i * pes;
+            size_t k = 0;
+            while (k < 36 && p[k]) k++;
+            if (k != nl || memcmp(p, name, nl) != 0) continue;
+            uint32_t first = le32(p + 40), num = le32(p + 44);
+            if (num > MAX_EXTENTS_OUT || first + num > ecnt) goto out;
+            out->n = num;
+            out->total = 0;
+            for (uint32_t j = 0; j < num; j++) {
+                const uint8_t *e = b + hsz + eoff + (size_t)(first + j) * ees;
+                if (le32(e + 8) != 0) goto out;            /* LINEAR only */
+                out->sectors[j] = le64(e);
+                out->start[j] = le64(e + 12);
+                out->total += out->sectors[j];
+            }
+            rc = 0;
+            break;
+        }
+    }
+out:
+    sys_munmap(b, cap);
+    sys_close(fd);
+    return rc;
+}
+
+/* Map a logical partition with dm-linear through partdmctl. */
+static int dm_map(const char *name, const ext_list_t *ex) {
+    char specs[MAX_EXTENTS_OUT][128];
+    char *argv[MAX_EXTENTS_OUT + 6];
+    int n = 0;
+    argv[n++] = (char *)"/system/bin/partdmctl";
+    argv[n++] = (char *)"map";
+    argv[n++] = (char *)name;
+    argv[n++] = (char *)"rw";
+    for (uint32_t i = 0; i < ex->n && i < MAX_EXTENTS_OUT; i++) {
+        const char *pre = "/dev/block/by-name/super:";
+        size_t k = 0;
+        while (pre[k]) { specs[i][k] = pre[k]; k++; }   /* fits 128 */
+        k = put_u64(specs[i], sizeof(specs[i]), k, ex->start[i]);
+        specs[i][k++] = ':';
+        k = put_u64(specs[i], sizeof(specs[i]), k, ex->sectors[i]);
+        specs[i][k] = 0;
+        argv[n++] = specs[i];
+    }
+    argv[n] = NULL;
+    {
+        char *rm[] = { (char *)"/system/bin/partdmctl", (char *)"remove", (char *)name, NULL };
+        run_prog(rm, NULL);
+    }
+    return run_prog(argv, NULL);
+}
+
+/* MTK UFS boot-region select (boot_control_definition HAL does this too).
+ * /dev/block/sda and /dev/block/sdb are the two 4 MiB UFS boot LUNs. */
+#define UFS_IOCTL_QUERY 0x5388
+#define UPIU_QUERY_OPCODE_READ_ATTR  0x3
+#define UPIU_QUERY_OPCODE_WRITE_ATTR 0x4
+#define QUERY_ATTR_IDN_BOOT_LUN_EN   0x00
+
+struct ufs_ioctl_query_data {
+    uint32_t opcode;
+    uint8_t idn;
+    uint8_t idx;
+    uint16_t buf_byte;
+    uint8_t *buf_ptr;
+};
+
+static int ufs_boot_lun(int want) {
+    int fd = sys_open("/dev/block/sdc", O_RDWR, 0);
+    if (fd < 0) { prints(2, "  slot: cannot open /dev/block/sdc\n"); return -1; }
+    struct ufs_ioctl_query_data q;
+    uint8_t v = 0;
+    int rc = -1, cur = -1;
+    q.opcode = UPIU_QUERY_OPCODE_READ_ATTR;
+    q.idn = QUERY_ATTR_IDN_BOOT_LUN_EN;
+    q.idx = 0;
+    q.buf_byte = 1;
+    q.buf_ptr = &v;
+    if (sc6(29, fd, (int64_t)UFS_IOCTL_QUERY, (int64_t)&q, 0, 0, 0) == 0) {
+        cur = v;
+        if (v == (uint8_t)want) {
+            rc = 0;
+        } else {
+            v = (uint8_t)want;
+            q.opcode = UPIU_QUERY_OPCODE_WRITE_ATTR;
+            if (sc6(29, fd, (int64_t)UFS_IOCTL_QUERY, (int64_t)&q, 0, 0, 0) == 0) {
+                uint8_t got = 0;
+                q.opcode = UPIU_QUERY_OPCODE_READ_ATTR;
+                q.buf_ptr = &got;
+                if (sc6(29, fd, (int64_t)UFS_IOCTL_QUERY, (int64_t)&q, 0, 0, 0) == 0 &&
+                    got == (uint8_t)want) {
+                    rc = 0;
+                }
+            }
+        }
+    }
+    sys_close(fd);
+    if (cur >= 0) {
+        prints(1, "  slot: UFS boot LUN ");
+        print_u64(1, (uint64_t)cur);
+        prints(1, " -> ");
+        print_u64(1, (uint64_t)want);
+        prints(1, rc == 0 ? "\n" : " (write not confirmed)\n");
+    }
+    return rc;
+}
+
+/* Set the A/B boot slot in the misc bootloader_control block. */
+static int set_slot_misc(int tslot) {
+    int fd = sys_open("/dev/block/by-name/misc", O_RDWR, 0);
+    if (fd < 0) { prints(2, "  slot: cannot open misc\n"); return -1; }
+    uint8_t bc[32];
+    if (xpread_fd(fd, bc, sizeof(bc), 2048) != (int64_t)sizeof(bc)) {
+        prints(2, "  slot: cannot read misc\n");
+        sys_close(fd);
+        return -1;
+    }
+    if (le32(bc + 4) != 0x42414342U) {
+        prints(2, "  slot: no bootloader_control magic in misc, slot not changed\n");
+        sys_close(fd);
+        return -1;
+    }
+    if (bc[8] != 1) {
+        prints(2, "  slot: unsupported bootloader_control version\n");
+        sys_close(fd);
+        return -1;
+    }
+    bc[0] = '_';
+    bc[1] = (uint8_t)(tslot ? 'b' : 'a');
+    bc[2] = 0;
+    bc[3] = 0;
+    bc[9] = 0x02;                                    /* nb_slot=2, tries=0, merge=0 */
+    bc[10] = 0;
+    /* slot_info[i] is 2 bytes: bitfields, then verity/reserved. */
+    bc[12 + tslot * 2] = (uint8_t)(0x0f | (7 << 4));          /* priority 15, 7 tries, not successful */
+    bc[12 + tslot * 2 + 1] = 0;
+    bc[12 + (1 - tslot) * 2] = (uint8_t)(0x0e | 0x80);        /* priority 14, successful */
+    bc[12 + (1 - tslot) * 2 + 1] = 0;
+    /* struct bootloader_control is 32 bytes: crc32_le sits at offset 28 and
+       covers the 28 bytes before it. */
+    uint32_t crc = crc32_le(0, bc, 28);
+    bc[28] = (uint8_t)(crc & 0xffU);
+    bc[29] = (uint8_t)((crc >> 8) & 0xffU);
+    bc[30] = (uint8_t)((crc >> 16) & 0xffU);
+    bc[31] = (uint8_t)((crc >> 24) & 0xffU);
+    int rc = xpwrite_fd(fd, bc, 32, 2048) == 32 ? 0 : -1;
+    sync_all();
+    sys_close(fd);
+    if (rc == 0) rc = ufs_boot_lun(tslot ? 2 : 1);
+    return rc;
+}
+
+/* One op is flashable in place only when it is a full-OTA op. */
+static int op_full_ok(const uint8_t *opb, size_t oplen) {
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    uint64_t type = 999;
+    while (pb_next(opb, oplen, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn == 1 && wt == 0) type = v;
+        else if (fn == 7 || fn == 9 || fn == 10) return 0;
+    }
+    return type == 0 || type == 1 || type == 6 || type == 7 || type == 8;
+}
+
+static int flash_parse(const char *path, flash_part_t *out, int max, int *count) {
+    int pfd; uint8_t *man; size_t msz; uint64_t dstart;
+    if (open_payload(path, &pfd, &man, &msz, &dstart) < 0) return -1;
+    int n = 0, ok = 1;
+    size_t off = 0;
+    uint32_t fn, wt; uint64_t v; const uint8_t *bp; size_t bl;
+    while (pb_next(man, msz, &off, &fn, &wt, &v, &bp, &bl) > 0) {
+        if (fn != 13 || wt != 2) continue;
+        if (n >= max) { ok = 0; break; }
+        flash_part_t *p = &out[n];
+        memset(p, 0, sizeof(*p));
+        p->full = 1;
+        size_t poff = 0;
+        uint32_t pfn, pwt; uint64_t pv; const uint8_t *pbp; size_t pbl;
+        while (pb_next(bp, bl, &poff, &pfn, &pwt, &pv, &pbp, &pbl) > 0) {
+            if (pfn == 1 && pwt == 2) {
+                size_t cl = pbl < sizeof(p->name) - 1 ? pbl : sizeof(p->name) - 1;
+                memcpy(p->name, pbp, cl);
+                p->name[cl] = 0;
+            } else if (pfn == 7 && pwt == 2) {
+                parse_part_info(pbp, pbl, &p->size, p->hash, &p->has_hash);
+            } else if (pfn == 8 && pwt == 2) {
+                p->ops++;
+                if (!op_full_ok(pbp, pbl)) p->full = 0;
+            }
+        }
+        if (!p->name[0] || !p->size) { ok = 0; break; }
+        n++;
+    }
+    sys_munmap(man, (msz + 4095U) & ~4095U);
+    sys_close(pfd);
+    *count = n;
+    return ok && n > 0 ? 0 : -1;
+}
+
+static void print_hex32(int fd, const uint8_t *h) {
+    static const char *H = "0123456789abcdef";
+    char b[64];
+    for (int i = 0; i < 32; i++) {
+        b[i * 2] = H[h[i] >> 4];
+        b[i * 2 + 1] = H[h[i] & 15];
+    }
+    xwrite_fd(fd, b, 64);
+}
+
+/* Read a written partition back and compare it to the payload hash. */
+static int verify_dev(const char *dev, uint64_t size, const uint8_t want[32]) {
+    int fd = sys_open(dev, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    sha256_ctx_t sha;
+    sha256_init(&sha);
+    uint8_t buf[65536];
+    uint64_t off = 0, rem = size;
+    while (rem > 0) {
+        size_t take = rem > sizeof(buf) ? sizeof(buf) : (size_t)rem;
+        if (xpread_fd(fd, buf, take, off) != (int64_t)take) { sys_close(fd); return -1; }
+        sha256_update(&sha, buf, take);
+        off += (uint64_t)take;
+        rem -= take;
+    }
+    sys_close(fd);
+    uint8_t got[32];
+    sha256_final(&sha, got);
+    if (memcmp(got, want, 32) != 0) {
+        prints(2, "  hash MISMATCH got ");
+        print_hex32(2, got);
+        prints(2, " want ");
+        print_hex32(2, want);
+        prints(2, "\n");
+        return -1;
+    }
+    prints(1, "  hash ok ");
+    print_hex32(1, got);
+    prints(1, "\n");
+    return 0;
+}
+
+/* Disable AVB verification on a freshly flashed vbmeta block device by setting
+ * HASHTREE_DISABLED|VERIFICATION_DISABLED (flags |= 3) and recomputing the
+ * header hash, mirroring vbmeta-flash.sh.  Returns 0 on success. */
+static int patch_vbmeta_dev(const char *dev) {
+    uint64_t devsz = 0;
+    if (dev_bytes(dev, &devsz) < 0 || devsz < 256) return -1;
+    int fd = sys_open(dev, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    uint8_t hdr[256];
+    if (xpread_fd(fd, hdr, 256, 0) != 256) { sys_close(fd); return -1; }
+    if (hdr[0] != 'A' || hdr[1] != 'V' || hdr[2] != 'B' || hdr[3] != '0') { sys_close(fd); return -1; }
+    uint64_t auth_sz = be64(hdr + 12);
+    uint64_t aux_sz = be64(hdr + 20);
+    uint32_t alg = be32(hdr + 28);
+    uint64_t hash_off = be64(hdr + 32);
+    uint64_t hash_sz = be64(hdr + 40);
+    uint64_t total = 256ULL + auth_sz + aux_sz;
+    if (total < 256 || total > devsz || total > (1ULL << 20)) { sys_close(fd); return -1; }
+    void *buf = sys_mmap((size_t)total);
+    if (!buf) { sys_close(fd); return -1; }
+    if (xpread_fd(fd, buf, (size_t)total, 0) != (int64_t)total) {
+        sys_munmap(buf, (size_t)total); sys_close(fd); return -1;
+    }
+    sys_close(fd);
+    uint8_t *b = (uint8_t *)buf;
+    uint32_t flags = be32(b + 120);
+    uint32_t new_flags = flags | 3U;
+    /* write big-endian u32 at 120 */
+    b[120] = (uint8_t)((new_flags >> 24) & 0xffU);
+    b[121] = (uint8_t)((new_flags >> 16) & 0xffU);
+    b[122] = (uint8_t)((new_flags >> 8) & 0xffU);
+    b[123] = (uint8_t)(new_flags & 0xffU);
+    if (alg != 0 && hash_sz >= 32) {
+        uint64_t aux_off = 256ULL + auth_sz;
+        sha256_ctx_t sha;
+        sha256_init(&sha);
+        sha256_update(&sha, b, 256);
+        sha256_update(&sha, b + aux_off, (size_t)aux_sz);
+        uint8_t digest[32];
+        sha256_final(&sha, digest);
+        uint64_t hash_abs = 256ULL + hash_off;
+        if (hash_abs + 32 <= total) memcpy(b + hash_abs, digest, 32);
+    }
+    int wfd = sys_open(dev, O_RDWR, 0);
+    if (wfd < 0) { sys_munmap(buf, (size_t)total); return -1; }
+    int rc = (xpwrite_fd(wfd, buf, (size_t)total, 0) == (int64_t)total) ? 0 : -1;
+    sync_all();
+    sys_close(wfd);
+    sys_munmap(buf, (size_t)total);
+    if (rc == 0) {
+        /* read back flags to confirm */
+        int rfd = sys_open(dev, O_RDONLY, 0);
+        if (rfd >= 0) {
+            uint8_t chk[4];
+            if (xpread_fd(rfd, chk, 4, 120) == 4) {
+                uint32_t got = be32(chk);
+                if (got != new_flags) rc = -1;
+            }
+            sys_close(rfd);
+        }
+    }
+    return rc;
+}
+
+/* Flash every partition of a full payload into one super slot + boot devices.
+ * Returns 0 on success, 1 on a write error, 2 when the payload cannot be
+ * flashed here (nothing has been written in that case). */
+static int cmd_flash(const char *path, int tslot) {
+    static flash_part_t parts[MAX_FLASH_PARTS];
+    static ext_list_t exts[MAX_FLASH_PARTS];
+    char names[MAX_FLASH_PARTS][80];
+    char devs[MAX_FLASH_PARTS][96];
+    int dynamic[MAX_FLASH_PARTS];
+    int np = 0;
+    const char *suffix = tslot ? "_b" : "_a";
+    uint64_t t0 = uptime_ms();
+
+    prints(1, "payload_tool 1.3: flashing slot ");
+    prints(1, suffix);
+    prints(1, "\n");
+
+    if (flash_parse(path, parts, MAX_FLASH_PARTS, &np) < 0) {
+        prints(2, "payload_tool: manifest not flashable by this tool\n");
+        return 2;
+    }
+    for (int i = 0; i < np; i++) {
+        if (!parts[i].full) {
+            prints(2, "payload_tool: " ); prints(2, parts[i].name);
+            prints(2, " is not a full-OTA partition; refusing\n");
+            return 2;
+        }
+    }
+
+    /* Preflight: resolve each target and prove its size.  Nothing is written
+       until every single target has passed. */
+    for (int i = 0; i < np; i++) {
+        char phys[96], slotted[128];
+        path_join(phys, sizeof(phys), "/dev/block/by-name/", parts[i].name);
+        path_join(slotted, sizeof(slotted), phys, suffix);
+        dynamic[i] = 0;
+        uint64_t sz = 0;
+        if (dev_bytes(slotted, &sz) == 0) {
+            if (sz < parts[i].size) {
+                prints(2, "payload_tool: "); prints(2, slotted);
+                prints(2, " is too small\n");
+                return 2;
+            }
+            size_t l = xstrlen(slotted);
+            memcpy(devs[i], slotted, l + 1);
+            memcpy(names[i], parts[i].name, xstrlen(parts[i].name) + 1);
+            continue;
+        }
+        path_join(names[i], sizeof(names[i]), parts[i].name, suffix);
+        if (super_lookup(tslot, names[i], &exts[i]) < 0) {
+            prints(2, "payload_tool: "); prints(2, names[i]);
+            prints(2, " has no super metadata in this slot\n");
+            return 2;
+        }
+        if (exts[i].total * 512ULL < parts[i].size) {
+            uint64_t want_mib = (parts[i].size + 1048575ULL) >> 20;
+            char mib[24];
+            u64_to_str(mib, want_mib);
+            char *envp[] = {
+                (char *)"PATH=/sbin:/system/bin:/system/xbin",
+                (char *)(tslot ? "LP_SLOT=1" : "LP_SLOT=0"),
+                NULL
+            };
+            char *argv[] = {
+                (char *)"/system/bin/bash", (char *)"/system/bin/lpmeta",
+                (char *)"grow", names[i], mib, NULL
+            };
+            prints(1, "  resize "); prints(1, names[i]);
+            prints(1, " to "); print_u64(1, want_mib); prints(1, " MiB\n");
+            if (run_prog(argv, envp) != 0 || super_lookup(tslot, names[i], &exts[i]) < 0) {
+                prints(2, "payload_tool: cannot size "); prints(2, names[i]); prints(2, "\n");
+                return 2;
+            }
+        }
+        path_join(devs[i], sizeof(devs[i]), "/dev/block/mapper/", names[i]);
+        dynamic[i] = 1;
+    }
+
+    /* Write.  Each partition goes straight into its block device. */
+    int fails = 0;
+    for (int i = 0; i < np && !fails; i++) {
+        if (dynamic[i] && dm_map(names[i], &exts[i]) != 0) {
+            prints(2, "payload_tool: cannot map "); prints(2, names[i]); prints(2, "\n");
+            fails = 1;
+            break;
+        }
+        uint64_t sz = 0;
+        if (dev_bytes(devs[i], &sz) < 0 || sz < parts[i].size) {
+            prints(2, "payload_tool: bad target size for "); prints(2, devs[i]); prints(2, "\n");
+            fails = 1;
+            break;
+        }
+        if (is_mounted_dev(devs[i])) {
+            prints(2, "payload_tool: "); prints(2, devs[i]); prints(2, " is mounted\n");
+            fails = 1;
+            break;
+        }
+        prints(1, "  write "); prints(1, parts[i].name);
+        prints(1, " ("); print_u64(1, parts[i].size >> 20); prints(1, " MiB, ");
+        print_u64(1, parts[i].ops); prints(1, " ops) -> "); prints(1, devs[i]); prints(1, "\n");
+        if (cmd_extract(path, parts[i].name, devs[i], FLASH_JOBS) != 0) {
+            prints(2, "payload_tool: write failed for "); prints(2, parts[i].name); prints(2, "\n");
+            fails = 1;
+            break;
+        }
+    }
+    if (fails) { sync_all(); return 1; }
+
+    sync_all();
+
+    /* Read every partition back and compare it to the payload hash. */
+    for (int i = 0; i < np && !fails; i++) {
+        if (!parts[i].has_hash) continue;
+        prints(1, "  verify "); prints(1, parts[i].name); prints(1, "\n");
+        if (verify_dev(devs[i], parts[i].size, parts[i].hash) != 0) fails = 1;
+    }
+    if (fails) { prints(2, "payload_tool: verification failed\n"); return 1; }
+
+    /* Disable AVB verification on any vbmeta partition we just flashed. */
+    for (int i = 0; i < np; i++) {
+        if (xstrcmp(parts[i].name, "vbmeta") == 0 ||
+            xstrcmp(parts[i].name, "vbmeta_system") == 0 ||
+            xstrcmp(parts[i].name, "vbmeta_vendor") == 0) {
+            prints(1, "  disable-verify "); prints(1, parts[i].name); prints(1, "\n");
+            if (patch_vbmeta_dev(devs[i]) != 0) { prints(2, "  disable-verify FAILED on "); prints(2, devs[i]); prints(2, "\n"); }
+        }
+    }
+
+    if (set_slot_misc(tslot) == 0) {
+        prints(1, "  slot: next boot uses "); prints(1, suffix); prints(1, "\n");
+    } else {
+        prints(2, "  slot: misc update skipped\n");
+    }
+
+    {
+        uint64_t ms = uptime_ms() - t0;
+        prints(1, "  done: "); print_u64(1, np); prints(1, " partitions in ");
+        print_u64(1, ms / 1000ULL); prints(1, ".");
+        print_u64(1, (ms % 1000ULL) / 100ULL); prints(1, " s\n");
+    }
+    return 0;
+}
+
+/* TWRP's Install button runs /system/bin/update_engine_sideload.  When the
+ * package is a full A/B payload we flash it with the parallel writer above.
+ * Anything else (adb sideload, network, delta payloads, unexpected files)
+ * goes to the stock binary untouched. */
+static int sideload_wrapper(int argc, char **argv) {
+    const char *ppath = NULL;
+    uint64_t offset = 0;
+    int sideload = 0;
+    for (int i = 1; i < argc; i++) {
+        prints(1, "  twrp-arg: "); prints(1, argv[i]); prints(1, "\n");
+    }
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (starts_with(a, "--payload=")) {
+            a += 10;
+            if (starts_with(a, "file://")) a += 7;
+            ppath = a;
+        } else if (starts_with(a, "--offset=")) {
+            offset = parse_u64(a + 9);
+        } else if (xstrcmp(a, "--sideload") == 0 || xstrcmp(a, "--network") == 0) {
+            sideload = 1;
+        }
+    }
+
+    if (!sideload && ppath) {
+        uint64_t base = offset;
+        if (ends_with(ppath, ".zip")) {
+            uint64_t zb = 0;
+            if (zip_entry_offset(ppath, "payload.bin", &zb) == 0) base = zb;
+        }
+        int fd = sys_open(ppath, O_RDONLY, 0);
+        if (fd >= 0) {
+            uint8_t magic[4];
+            int ok = xpread_fd(fd, magic, 4, base) == 4 && memcmp(magic, "CrAU", 4) == 0;
+            sys_close(fd);
+            if (ok) {
+                g_base = base;
+                int tslot = 1 - active_slot();
+                int rc = cmd_flash(ppath, tslot);
+                if (rc == 0) return 0;
+                if (rc != 2) return 1;
+                prints(2, "payload_tool: falling back to stock update_engine\n");
+            }
+        }
+    }
+
+    prints(1, "payload_tool: handing over to update_engine_sideload.orig\n");
+    sys_execve("/system/bin/update_engine_sideload.orig", argv, NULL);
+    prints(2, "payload_tool: cannot exec update_engine_sideload.orig\n");
+    return 1;
+}
+
 static uint64_t parse_u64(const char *s) {
     uint64_t v = 0;
     if (!s) return 0;
@@ -1934,12 +2696,28 @@ static uint64_t parse_u64(const char *s) {
 }
 
 int main(int argc, char **argv) {
+    /* TWRP runs /system/bin/update_engine_sideload on Install. */
+    if (argv && argv[0] && ends_with(argv[0], "update_engine_sideload")) {
+        return sideload_wrapper(argc, argv);
+    }
     if (argc < 2) {
-        prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract [-j N] <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry] | --version\n");
+        prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract [-j N] <payload.bin> <part> <out> [base] | flash <payload|zip> <a|b> [base] | setslot <a|b> | zipbase <archive.zip> [entry] | --version\n");
         return 1;
     }
     if (xstrcmp(argv[1], "--version") == 0 || xstrcmp(argv[1], "-V") == 0) {
-        prints(1, "payload_tool 1.2 (camellia)\n"); return 0;
+        prints(1, "payload_tool 1.3 (camellia)\n"); return 0;
+    }
+    if (xstrcmp(argv[1], "setslot") == 0) {
+        if (argc < 3) { prints(2, "payload_tool: setslot needs a or b\n"); return 1; }
+        return set_slot_misc(xstrcmp(argv[2], "b") == 0 ? 1 : 0) == 0 ? 0 : 1;
+    }
+    if (xstrcmp(argv[1], "flash") == 0) {
+        if (argc < 4) {
+            prints(2, "payload_tool: flash needs <payload|zip> <a|b> [base]\n");
+            return 1;
+        }
+        if (argc >= 5) g_base = parse_u64(argv[4]);
+        return cmd_flash(argv[2], xstrcmp(argv[3], "b") == 0 ? 1 : 0);
     }
     if (xstrcmp(argv[1], "list") == 0) {
         if (argc < 3) { prints(2, "payload_tool: list needs a payload path\n"); return 1; }
@@ -1974,7 +2752,7 @@ int main(int argc, char **argv) {
         if (argc == 3) return cmd_zipbase(argv[2], "payload.bin");
         if (argc == 4) return cmd_zipbase(argv[2], argv[3]);
     }
-    prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract [-j N] <payload.bin> <part> <out> [base] | zipbase <archive.zip> [entry] | --version\n");
+    prints(2, "Usage: payload_tool list|info|check <payload.bin> [base] | extract [-j N] <payload.bin> <part> <out> [base] | flash <payload|zip> <a|b> [base] | zipbase <archive.zip> [entry] | --version\n");
     return 1;
 }
 

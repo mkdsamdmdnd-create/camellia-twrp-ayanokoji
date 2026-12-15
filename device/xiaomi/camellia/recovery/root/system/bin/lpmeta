@@ -225,6 +225,13 @@ find_part() {   # $1 = partition name (with or without slot suffix); echoes inde
 # occupied sectors of BOTH slots, one "start end" pair per line
 collect_used() {
     local slot
+    # Save the caller's metadata state so this scan never corrupts it:
+    # collect_used overwrites $TMP/meta (and the globals read from it) with
+    # each slot it walks, which used to leak slot 1's group names into slot 0.
+    cp -f "$META" "$TMP/meta.saved" 2>/dev/null || true
+    printf '%s\n' "$HSZ" "$TSZ" "$P_OFF" "$P_NUM" "$P_ES" "$E_OFF" "$E_NUM" "$E_ES" \
+        "$G_OFF" "$G_NUM" "$G_ES" "$B_OFF" "$B_NUM" "$B_ES" "$SLOT_LOADED" \
+        > "$TMP/globals.saved" 2>/dev/null || true
     : > "$TMP/used"
     for ((slot = 0; slot < SLOTS; slot++)); do
         load_slot "$slot" || continue
@@ -239,6 +246,14 @@ collect_used() {
         done
     done
     sort -n -k1,1 "$TMP/used"
+    # Restore the caller's metadata state (see save above).
+    if [ -f "$TMP/meta.saved" ]; then cp -f "$TMP/meta.saved" "$META" 2>/dev/null; fi
+    if [ -f "$TMP/globals.saved" ]; then
+        { read -r HSZ; read -r TSZ; read -r P_OFF; read -r P_NUM; read -r P_ES;
+          read -r E_OFF; read -r E_NUM; read -r E_ES; read -r G_OFF; read -r G_NUM;
+          read -r G_ES; read -r B_OFF; read -r B_NUM; read -r B_ES; read -r SLOT_LOADED; } \
+            < "$TMP/globals.saved" 2>/dev/null || true
+    fi
 }
 
 free_gaps() {   # "start end" for every gap, from 1 MiB upwards
@@ -278,13 +293,16 @@ emit_extent() {   # $1 = sectors, $2 = start sector; one LpMetadataExtent
 
 rebuild() {
     local target=$1 list=$2 i j first num s st count idx=0
+    # Re-read the slot being edited so free_gaps state corruption cannot leak
+    # the other slot's group names into this rebuild.
+    load_slot "$SLOT_IDX" 2>/dev/null || true
     : > "$TMP/par.tmp"
     : > "$TMP/ext.tmp"
 
     for ((i = 0; i < P_NUM; i++)); do
         dd if="$META" of="$TMP/entry" bs=1 skip="$(p_ent "$i")" count=52 2>/dev/null
         if [ "$i" = "$target" ]; then
-            count=$(wc -l < "$list" | tr -d ' ')
+            count=$(sed '/^[[:space:]]*$/d' "$list" 2>/dev/null | wc -l | tr -d ' ')
             while read -r s st; do
                 [ -z "${s:-}" ] && continue
                 emit_extent "$s" "$st"
@@ -316,6 +334,7 @@ rebuild() {
     dd if="$META" of="$TMP/new" bs=1 count="$HSZ" 2>/dev/null
     cat "$TMP/tables" >> "$TMP/new"
 
+    put32 "$TMP/new" 0 80                           # partition table offset (always 0)
     put32 "$TMP/new" "$new_tsz" 44                    # tables_size
     put32 "$TMP/new" "$new_e_off" 92                  # extents offset
     put32 "$TMP/new" "$idx" 96                        # extents count
@@ -341,6 +360,9 @@ save_metadata() {   # writes $TMP/new to primary + backup of the loaded slot
         count=$(((BASE + MAX * SLOTS * 2 + 4095) / 4096)) 2>/dev/null
     for kind in primary backup; do
         off=$(meta_off "$SLOT_LOADED" "$kind")
+        # Zero the whole slot first so stale group/partition bytes from a
+        # previous (larger) layout cannot survive and be misread later.
+        dd if=/dev/zero of="$SUPER" bs=1 seek="$off" count="$MAX" conv=notrunc 2>/dev/null || true
         dd if="$TMP/new" of="$SUPER" bs=1 seek="$off" conv=notrunc 2>/dev/null \
             || die "write to $SUPER failed"
     done

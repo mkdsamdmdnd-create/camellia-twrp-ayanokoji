@@ -507,30 +507,45 @@ def layer2(img):
     for p in ("system/bin/partial-flash", "system/bin/vbmeta-flash.sh",
               "system/bin/ota-cleanup", "system/bin/twrp-tools.sh",
               "system/bin/lpfix.sh", "system/bin/injecttwrp",
-              "system/bin/format-data.sh", "system/bin/nvt-touch-resume.sh",
-              "system/bin/update_engine_sideload"):
+              "system/bin/format-data.sh", "system/bin/nvt-touch-resume.sh"):
         ent = by.get(p)
         if ent is None:
             check(2, f"script {p} present", False, "missing")
             continue
         head = ent[0].split(b"\n", 1)[0].decode("utf8", "replace")
         check(2, f"script {p} has a shell shebang", head.startswith("#!"), head)
-    check(2, "update_engine_sideload is the ota-cleanup wrapper",
-          (by.get("system/bin/update_engine_sideload", (b"", 0))[0]
-           .startswith(b"#!/system/bin/sh"))
-          and b"update_engine_sideload.bin" in by.get("system/bin/update_engine_sideload", (b"", 0))[0]
-          and "system/bin/update_engine_sideload.bin" in by)
-    # overnight additions: diagnostic binaries/scripts must be present
-    for p in ("system/bin/dmctl", "system/bin/payload_tool"):
+    # TWRP runs /system/bin/update_engine_sideload on Install.  Our parallel
+    # flasher is either the resolved payload_tool binary or a symlink to it;
+    # the stock updater is kept beside it as update_engine_sideload.orig for
+    # adb sideload and delta payloads.
+    ue_ent = by.get("system/bin/update_engine_sideload")
+    pt_ent = by.get("system/bin/payload_tool")
+    ue_is_symlink = ue_ent is not None and (ue_ent[1] & 0o170000) == 0o120000
+    check(2, "update_engine_sideload hooks payload_tool (symlink or copy)",
+          ue_ent is not None and pt_ent is not None and
+          (ue_is_symlink or ue_ent[0] == pt_ent[0]) and
+          "system/bin/update_engine_sideload.orig" in by)
+    # overnight additions: diagnostic binaries/scripts must be present.
+    # partdmctl is a Soong aarch64 binary (dynamic, uses the ramdisk libs);
+    # payload_tool is the freestanding static aarch64 tool.
+    lib_names = {n.rsplit("/", 1)[-1] for n in by
+                 if n.endswith(".so") or ".so." in n}
+    for p in ("system/bin/partdmctl", "system/bin/payload_tool"):
         ent = by.get(p)
         check(2, f"diagnostic tool {p} present and executable",
               ent is not None and bool(ent[1] & 0o111),
               f"mode {ent[1] & 0o7777:04o}" if ent else "missing")
         if ent and ent[0].startswith(b"\x7fELF"):
             e = elf_info(ent[0])
-            check(2, f"diagnostic tool {p} is aarch64 freestanding",
-                  e.get("machine") == MACHINE_AARCH64 and not e.get("needed"),
-                  f"machine={e.get('machine')} needed={e.get('needed')}")
+            if p.endswith("payload_tool"):
+                check(2, f"diagnostic tool {p} is aarch64 freestanding",
+                      e.get("machine") == MACHINE_AARCH64 and not e.get("needed"),
+                      f"machine={e.get('machine')} needed={e.get('needed')}")
+            else:
+                missing = [x for x in (e.get("needed") or []) if x not in lib_names]
+                check(2, f"diagnostic tool {p} is aarch64 with ramdisk deps",
+                      e.get("machine") == MACHINE_AARCH64 and not missing,
+                      f"machine={e.get('machine')} missing={missing}")
     for p in ("system/bin/partdoc", "system/bin/lpmeta"):
         ent = by.get(p)
         check(2, f"script {p} present",
