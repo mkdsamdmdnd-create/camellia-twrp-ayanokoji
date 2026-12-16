@@ -360,7 +360,11 @@ fastboot $* reboot
         check("exec flashes userdata byte-for-byte", open(os.path.join(bn1, "userdata"), "rb").read(len(ud_bytes)) == ud_bytes)
         check("exec patches vbmeta_a flags=3 + AVB hash", verify_vbmeta(os.path.join(bn1, "vbmeta_a"), vb_aux))
         check("exec patches vbmeta_system_a flags=3 + AVB hash", verify_vbmeta(os.path.join(bn1, "vbmeta_system_a"), vbs_aux))
-        check("exec formats metadata via mke2fs", "mke2fs -t ext4" in open(tools["tool_log"]).read())
+        tlog = open(tools["tool_log"]).read()
+        check("exec sets active slot via payload_tool", "payload_tool setslot a" in tlog and "no payload_tool/bootctl available" not in out_e)
+        check("exec unmounts /metadata before mke2fs -F",
+              "umount /metadata" in tlog and "mke2fs -t ext4 -F" in tlog and
+              tlog.index("umount /metadata") < tlog.index("mke2fs -t ext4 -F"))
         check("exec leaves preloader & seccfg untouched",
               open(os.path.join(bn1, "preloader"), "rb").read() == b"\xA5" * 262144 and
               open(os.path.join(bn1, "seccfg"), "rb").read() == b"\xA5" * 262144)

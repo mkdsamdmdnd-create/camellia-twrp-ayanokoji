@@ -538,11 +538,11 @@ fb_format_dev() {
             if [ -x "$MAKEF2FS_BIN" ]; then
                 "$MAKEF2FS_BIN" -f "$dev"
             else
-                "$MKE2FS_BIN" -t f2fs "$dev"
+                "$MKE2FS_BIN" -t f2fs -F "$dev"
             fi
             ;;
         *)
-            "$MKE2FS_BIN" -t "$fs" "$dev"
+            "$MKE2FS_BIN" -t "$fs" -F "$dev"
             ;;
     esac
 }
@@ -552,7 +552,7 @@ fb_wipe_userdata() {
     if [ -x "$MAKEF2FS_BIN" ]; then
         "$MAKEF2FS_BIN" -f "$dev"
     else
-        "$MKE2FS_BIN" -t ext4 "$dev"
+        "$MKE2FS_BIN" -t ext4 -F "$dev"
     fi
 }
 
@@ -613,14 +613,28 @@ fb_source_storage_kind() {
     printf '%s' "$kind"
 }
 
-fb_umount_data() {
+fb_umount_part() {
+    local base=${1,,} dev=${2:-}
+    base=${base%_a}; base=${base%_b}
+    local mp=""
+    case "$base" in
+        userdata) mp="/data" ;;
+        *) [ -n "$base" ] && mp="/$base" ;;
+    esac
     if [ -n "${UMOUNT_BIN:-}" ]; then
-        "$UMOUNT_BIN" /data >/dev/null 2>&1 || true
+        [ -n "$mp" ] && { "$UMOUNT_BIN" "$mp" >/dev/null 2>&1 || true; }
         return 0
     fi
-    if grep -qE '[[:space:]]/data[[:space:]]' /proc/mounts 2>/dev/null; then
-        umount /data >/dev/null 2>&1 || umount -l /data >/dev/null 2>&1 || true
+    if [ -n "$mp" ] && grep -qE "[[:space:]]${mp}[[:space:]]" /proc/mounts 2>/dev/null; then
+        umount "$mp" >/dev/null 2>&1 || umount -l "$mp" >/dev/null 2>&1 || true
     fi
+    if [ -n "$dev" ]; then
+        umount "$dev" >/dev/null 2>&1 || umount -l "$dev" >/dev/null 2>&1 || true
+    fi
+}
+
+fb_umount_data() {
+    fb_umount_part "userdata" "${1:-}"
 }
 
 flush_batch() {
@@ -690,13 +704,35 @@ do_set_active() {
     esac
     printf 'SET_ACTIVE %s\n' "$letter"
     if [ "$RUN_MODE" = "exec" ]; then
-        local rc=0
-        if [ -x "$PAYLOAD_BIN" ]; then
-            "$PAYLOAD_BIN" setslot "$letter" || rc=$?
-        elif command -v bootctl >/dev/null 2>&1; then
-            bootctl set-active="$letter" || rc=$?
+        local rc=0 slotnum=0 pbin="" bctl="" tbin=""
+        [ "$letter" = "b" ] && slotnum=1
+        for pbin in "$PAYLOAD_BIN" /system/bin/payload_tool /sbin/payload_tool; do
+            [ -n "$pbin" ] && [ -x "$pbin" ] && break
+            pbin=""
+        done
+        [ -z "$pbin" ] && pbin=$(command -v payload_tool 2>/dev/null || true)
+        if [ -n "$pbin" ] && [ -x "$pbin" ]; then
+            "$pbin" setslot "$letter" || rc=$?
         else
-            note "set-active $letter: no payload_tool/bootctl available"
+            for bctl in /system/bin/bootctl /sbin/bootctl; do
+                [ -x "$bctl" ] && break
+                bctl=""
+            done
+            [ -z "$bctl" ] && bctl=$(command -v bootctl 2>/dev/null || true)
+            if [ -n "$bctl" ]; then
+                "$bctl" set-active-boot-slot "$slotnum" >/dev/null 2>&1 || "$bctl" set-active="$letter" || rc=$?
+            else
+                for tbin in /system/bin/twrp /sbin/twrp; do
+                    [ -x "$tbin" ] && break
+                    tbin=""
+                done
+                [ -z "$tbin" ] && tbin=$(command -v twrp 2>/dev/null || true)
+                if [ -n "$tbin" ]; then
+                    "$tbin" setslot "$letter" || rc=$?
+                else
+                    note "set-active $letter: no payload_tool/bootctl available"
+                fi
+            fi
         fi
         if [ $rc -ne 0 ]; then
             err "failed to set active slot $letter"
@@ -782,7 +818,8 @@ handle_erase() {
         if [ "$RUN_MODE" = "exec" ]; then
             local dev=""
             if dev=$(fb_resolve_dev "$part" "$letter"); then
-                if ! "$MKE2FS_BIN" -t ext4 "$dev"; then
+                fb_umount_part "$base" "$dev"
+                if ! "$MKE2FS_BIN" -t ext4 -F "$dev"; then
                     err "format metadata failed"; HAD_ERROR=1
                 fi
             else
@@ -815,6 +852,7 @@ handle_erase() {
     if [ "$RUN_MODE" = "exec" ]; then
         local dev=""
         if dev=$(fb_resolve_dev "$part" "$letter"); then
+            fb_umount_part "$base" "$dev"
             if ! fb_erase_other "$dev"; then
                 err "erase $part failed"; HAD_ERROR=1
             fi
@@ -856,6 +894,7 @@ handle_format() {
         [ "$OPT_SLOT" = "a" ] || [ "$OPT_SLOT" = "b" ] && letter=$OPT_SLOT
         local dev=""
         if dev=$(fb_resolve_dev "$part" "$letter"); then
+            fb_umount_part "$base" "$dev"
             if ! fb_format_dev "$dev" "$fs"; then
                 err "format $part failed"; HAD_ERROR=1
             fi
@@ -880,7 +919,8 @@ handle_wipe() {
     if [ "$RUN_MODE" = "exec" ]; then
         local dev=""
         if dev=$(fb_resolve_dev "metadata" "$CUR_SLOT_LETTER"); then
-            "$MKE2FS_BIN" -t ext4 "$dev" || { err "format metadata failed"; HAD_ERROR=1; }
+            fb_umount_part "metadata" "$dev"
+            "$MKE2FS_BIN" -t ext4 -F "$dev" || { err "format metadata failed"; HAD_ERROR=1; }
         else
             printf 'SKIPPED format metadata (no matching partition)\n'
         fi
