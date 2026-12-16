@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 PYTHON := python3
 
-ELFS := work/dmremove work/dmctl work/payload_tool
+ELFS := work/dmremove work/dmctl work/payload_tool work/flash_folder
 TARGET_IMG := TWRP-lpfix.img
 BASE_IMG := TWRP.img
 
@@ -25,6 +25,9 @@ work/dmctl: device/xiaomi/camellia/tools/dmctl.c work/src/build_dmremove.py
 	$(PYTHON) work/src/build_dmremove.py --src $< --out $@
 
 work/payload_tool: device/xiaomi/camellia/tools/payload_tool.c work/src/build_payload_tool.py
+	$(PYTHON) work/src/build_payload_tool.py $< $@
+
+work/flash_folder: device/xiaomi/camellia/tools/flash_folder.c work/src/build_payload_tool.py
 	$(PYTHON) work/src/build_payload_tool.py $< $@
 
 build: binaries

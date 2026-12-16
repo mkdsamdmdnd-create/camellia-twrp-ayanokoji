@@ -47,7 +47,9 @@ PRODUCT_PACKAGES += \
 PRODUCT_PACKAGES += \
     partdmctl \
     dmremove \
-    payload_tool
+    payload_tool \
+    flash_folder \
+    7zz
 
 # Encryption / resetprop recovery library
 PRODUCT_PACKAGES += \

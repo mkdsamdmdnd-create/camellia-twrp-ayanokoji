@@ -6,3 +6,12 @@
 
 soong_namespace {
 }
+
+cc_prebuilt_binary {
+    name: "7zz",
+    recovery: true,
+    srcs: ["prebuilt/7zz"],
+    strip: {
+        none: true,
+    },
+}

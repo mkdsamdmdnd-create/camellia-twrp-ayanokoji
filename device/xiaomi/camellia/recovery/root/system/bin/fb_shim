@@ -1,0 +1,7 @@
+#!/system/bin/bash
+# fb_shim - fastboot command shim used while capturing a flash script.
+# fb_script_runner.sh places a copy named "fastboot" at the front of PATH.
+if [ -n "${FB_BASH:-}" ]; then
+    exec "$FB_BASH" "${FB_RUNNER:-/system/bin/fb_script_runner.sh}" --shim "$@"
+fi
+exec "${FB_RUNNER:-/system/bin/fb_script_runner.sh}" --shim "$@"

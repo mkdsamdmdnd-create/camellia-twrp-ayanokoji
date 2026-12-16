@@ -35,14 +35,14 @@ jobs:
       - name: Install toolkit dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang make cpio gzip python3
+          sudo apt-get install -y clang make cpio gzip python3 p7zip-full
 
       - name: Compile static AArch64 binaries (freestanding)
         run: make -B binaries
 
       - name: Compile-check Soong C tools (-D__ANDROID_BUILD__)
         run: |
-          for t in dmremove dmctl payload_tool; do
+          for t in dmremove dmctl payload_tool flash_folder; do
             clang -D__ANDROID_BUILD__ -O2 -Wall -Wextra -Werror \
               -Wno-unused-parameter -Wno-unused-function \
               -c "device/xiaomi/camellia/tools/${t}.c" -o "/tmp/${t}.o"
@@ -60,10 +60,16 @@ jobs:
               head -n 1 "$s" | grep -q "bash" && bash -n "$s" || sh -n "$s"
             fi
           done
-          python3 -m py_compile work/repack_twrp.py work/verify_img.py work/src/build_dmremove.py work/src/build_payload_tool.py tools/test_camellia_twrp.py
+          python3 -m py_compile work/repack_twrp.py work/repack_camellia.py work/verify_img.py work/src/build_dmremove.py work/src/build_payload_tool.py tools/test_camellia_twrp.py tools/test_flash_folder.py tools/test_fb_translator.py
           for p in patches/bootable_recovery/*.patch; do
             git apply --numstat --summary "$p"
           done
+
+      - name: Offline Flash / Archive / Fastboot translator tests
+        run: |
+          python3 tools/test_flash_folder.py
+          python3 tools/test_fb_translator.py
+          python3 tools/test_lpmeta_regression.py
 
       - name: Boot & runtime test harness (no phone)
         run: |
@@ -235,6 +241,9 @@ jobs:
               b'system/bin/partdmctl',
               b'system/bin/dmremove',
               b'system/bin/payload_tool',
+              b'system/bin/fb_script_runner.sh',
+              b'system/bin/fb_shim',
+              b'system/bin/7zz',
               b'system/etc/twrp.flags',
               b'system/etc/mke2fs.conf',
           ):

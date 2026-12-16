@@ -40,3 +40,18 @@ cc_binary {
         "-Wno-unused-function",
     ],
 }
+
+cc_binary {
+    name: "flash_folder",
+    recovery: true,
+    srcs: ["flash_folder.c"],
+    cflags: [
+        "-D__ANDROID_BUILD__",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-Wno-unused-function",
+    ],
+}

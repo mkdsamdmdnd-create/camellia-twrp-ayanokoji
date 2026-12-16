@@ -1,0 +1,133 @@
+--- a/gui/theme/common/portrait.xml
++++ b/gui/theme/common/portrait.xml
+@@ -4011,6 +4011,15 @@
+ 						<action function="page">partial_pick_src</action>
+ 					</actions>
+ 				</listitem>
++				<listitem name="Smart Flash (Folder / RAR / Script)">
++					<actions>
++						<action function="set">tw_ff_pick_full=</action>
++						<action function="set">tw_ff_pick_name=</action>
++						<action function="set">tw_ff_scan_started=0</action>
++						<action function="set">tw_ff_scanned=0</action>
++						<action function="page">flash_folder_pick</action>
++					</actions>
++				</listitem>
+ 				<listitem name="Partition Doctor &amp; Smart Mount">
+ 					<action function="page">partdoc_menu</action>
+ 				</listitem>
+@@ -6630,5 +6639,114 @@
+ 				</actions>
+ 			</action>
+ 		</page>
++		<page name="flash_folder_pick">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>Smart Flash (Folder / RAR / Script)</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>Select any .img inside the target folder, or a .rar / .sh / .bat (%tw_storage_display_name%)</text>
++			</text>
++
++			<template name="sort_options"/>
++
++			<fileselector>
++				<placement x="%indent%" y="%row3_y%" w="%content_width%" h="%fileselector_install_height%"/>
++				<text>%tw_ff_pick_path%</text>
++				<filter extn=".img;.rar;.sh;.bat" folders="1" files="1"/>
++				<path name="tw_ff_pick_path" default="/sdcard"/>
++				<data name="tw_ff_pick_full"/>
++				<selection name="tw_ff_pick_name"/>
++			</fileselector>
++
++			<button style="main_button_half_height">
++				<placement x="%indent%" y="%row21a_y%"/>
++				<text>{@select_storage_btn=Select Storage}</text>
++				<actions>
++					<action function="set">tw_back=flash_folder_pick</action>
++					<action function="overlay">select_storage</action>
++				</actions>
++			</button>
++
++			<action>
++				<conditions>
++					<condition var1="tw_ff_pick_full" op="modified"/>
++				</conditions>
++				<actions>
++					<action function="set">tw_ff_scan_started=0</action>
++					<action function="set">tw_ff_scanned=0</action>
++					<action function="page">flash_folder_confirm</action>
++				</actions>
++			</action>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="page">advanced</action>
++			</action>
++		</page>
++
++		<page name="flash_folder_confirm">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>Smart Flash (Folder / RAR / Script)</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>%tw_ff_pick_full%</text>
++			</text>
++
++			<template name="console"/>
++			<template name="progress_bar"/>
++
++			<action>
++				<condition var1="tw_ff_scan_started" var2="0"/>
++				<actions>
++					<action function="set">tw_ff_scan_started=1</action>
++					<action function="cmd">/system/bin/fb_script_runner.sh plan "%tw_ff_pick_full%"</action>
++					<action function="set">tw_ff_scanned=1</action>
++				</actions>
++			</action>
++
++			<slider>
++				<condition var1="tw_ff_scanned" var2="1"/>
++				<text>Swipe to Execute Smart Flash</text>
++				<actions>
++					<action function="set">tw_back=flash_folder_pick</action>
++					<action function="set">tw_action=cmd</action>
++					<action function="set">tw_action_param=/system/bin/fb_script_runner.sh exec "%tw_ff_pick_full%"</action>
++					<action function="set">tw_has_action2=0</action>
++					<action function="set">tw_action_text1=Executing Smart Flash...</action>
++					<action function="set">tw_action_text2=RAR / fastboot script / 8-worker batch</action>
++					<action function="set">tw_complete_text1=Smart Flash Complete</action>
++					<action function="page">action_page</action>
++				</actions>
++			</slider>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<actions>
++					<action function="set">tw_ff_scan_started=0</action>
++					<action function="set">tw_ff_scanned=0</action>
++					<action function="page">flash_folder_pick</action>
++				</actions>
++			</action>
++		</page>
+ 	</pages>
+ </recovery>
