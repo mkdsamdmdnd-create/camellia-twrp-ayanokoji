@@ -595,6 +595,53 @@ fi
               "WARNING: target slot _a has EMPTY logical partitions in super while slot _b is populated" in out9,
               out9.strip()[-300:])
 
+        # ---- 8. Real .7z archive (with directories + nested folder) via system 7z ----
+        sevenz_bin = shutil.which("7z") or shutil.which("7zz")
+        if sevenz_bin:
+            r10 = os.path.join(td, "root10")
+            bn10 = make_root(r10)
+            sz_src = os.path.join(td, "sz_src", "HyperPro-ROM")
+            sz_imgs = os.path.join(sz_src, "images")
+            os.makedirs(sz_imgs, exist_ok=True)
+            sz_boot = os.urandom(256 * 1024)
+            sz_logo = os.urandom(256 * 1024)
+            sz_vb_aux = make_vbmeta(os.path.join(sz_imgs, "vbmeta.img"))
+            open(os.path.join(sz_imgs, "boot.img"), "wb").write(sz_boot)
+            open(os.path.join(sz_imgs, "logo.bin"), "wb").write(sz_logo)
+            open(os.path.join(sz_src, "flash_all.sh"), "w").write(
+                "#!/bin/bash\n"
+                "fastboot flash boot images/boot.img\n"
+                "fastboot flash logo images/logo.bin\n"
+                "fastboot flash vbmeta images/vbmeta.img\n"
+                "fastboot reboot\n"
+            )
+            sz_store = os.path.join(td, "sz_store")
+            os.makedirs(sz_store, exist_ok=True)
+            sz_arch = os.path.join(sz_store, "HyperPro-ID.7z")
+            subprocess.run([sevenz_bin, "a", sz_arch, "HyperPro-ROM"],
+                           cwd=os.path.join(td, "sz_src"), capture_output=True, check=True)
+            tools_7z = dict(tools, unrar=sevenz_bin)
+            res10_p = run_runner(tools_7z, r10, "plan", sz_arch, slot="_a")
+            out10_p = res10_p.stdout + res10_p.stderr
+            check(".7z plan exits 0 (directories handled cleanly)",
+                  res10_p.returncode == 0 and "MODE 7Z + flash_all.sh" in out10_p and
+                  "FLASH boot slot=a" in out10_p, out10_p.strip()[:250])
+            check(".7z plan cleans temp extraction dir",
+                  not any(n.startswith(".twrp_extract_") for n in os.listdir(sz_store)))
+            res10_e = run_runner(tools_7z, r10, "exec", sz_arch, slot="_a")
+            out10_e = res10_e.stdout + res10_e.stderr
+            check(".7z exec exits 0", res10_e.returncode == 0, out10_e.strip()[:250])
+            check(".7z exec flashes boot_a byte-for-byte",
+                  open(os.path.join(bn10, "boot_a"), "rb").read(len(sz_boot)) == sz_boot)
+            check(".7z exec flashes logo_a byte-for-byte",
+                  open(os.path.join(bn10, "logo_a"), "rb").read(len(sz_logo)) == sz_logo)
+            check(".7z exec patches vbmeta_a flags=3 + hash",
+                  verify_vbmeta(os.path.join(bn10, "vbmeta_a"), sz_vb_aux))
+            check(".7z exec cleans temp extraction dir",
+                  not any(n.startswith(".twrp_extract_") for n in os.listdir(sz_store)))
+        else:
+            print("[SKIP] system 7z not found for .7z archive test")
+
     finally:
         if keep:
             print("kept tempdir:", td)

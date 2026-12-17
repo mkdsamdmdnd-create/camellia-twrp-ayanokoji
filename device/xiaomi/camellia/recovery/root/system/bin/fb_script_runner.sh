@@ -2,14 +2,14 @@
 # fb_script_runner.sh - Smart Flash planner/executor for TWRP.
 #
 # Usage:
-#   fb_script_runner.sh plan <folder|.img|.rar|.sh|.bat>
-#   fb_script_runner.sh exec <folder|.img|.rar|.sh|.bat>
+#   fb_script_runner.sh plan <folder|.img|.rar|.7z|.sh|.bat>
+#   fb_script_runner.sh exec <folder|.img|.rar|.7z|.sh|.bat>
 #   fb_script_runner.sh --getvar <name>
 #   fb_script_runner.sh --shim <fastboot args...>   (internal)
 #
 # The runner inspects the selected item:
 #   * folder / .img  -> flash_folder batch (8-worker parallel engine)
-#   * .rar (RAR5)    -> payload.bin -> payload_tool, flash script -> translator,
+#   * .rar / .7z     -> payload.bin -> payload_tool, flash script -> translator,
 #                       loose *.img -> flash_folder batch
 #   * .sh / .bat     -> fastboot script translator
 #
@@ -308,17 +308,29 @@ make_source_tmp() {
 rar_parse_list() {
     local slt=$1 out=$2
     awk '
-        /^----------/ { in_files = 1; next }
+        /^----------/ { in_files = 1; path = ""; size = 0; is_dir = 0; next }
         !in_files { next }
         /^Path = / {
-            if (path != "") print path "\t" size
+            if (path != "" && !is_dir) print path "\t" size
             path = substr($0, 8)
+            gsub(/\\/, "/", path)
+            sub(/\/+$/, "", path)
             size = 0
+            is_dir = 0
             next
         }
         /^Size = / { if (path != "") size = substr($0, 8) + 0; next }
-        END { if (path != "") print path "\t" size }
+        /^Folder = \+/ { if (path != "") is_dir = 1; next }
+        /^Attributes = [^ \t]*D/ { if (path != "") is_dir = 1; next }
+        END { if (path != "" && !is_dir) print path "\t" size }
     ' "$slt" > "$out"
+}
+
+archive_kind_label() {
+    case "${1,,}" in
+        *.7z) printf '7Z' ;;
+        *) printf 'RAR' ;;
+    esac
 }
 
 rar_first_basename_match() {
@@ -1271,8 +1283,9 @@ run_script_source() {
 
 run_rar_script() {
     local rar=$1 entry=$2 list=$3 total=$4
-    local base=${entry##*/}
-    printf 'MODE RAR + %s\n' "$base"
+    local base=${entry##*/} kind_lbl
+    kind_lbl=$(archive_kind_label "$rar")
+    printf 'MODE %s + %s\n' "$kind_lbl" "$base"
     printf 'TARGET_SLOT %s\n' "$CUR_SLOT_LETTER"
     local kind=sh
     [[ "${base,,}" == *.bat ]] && kind=bat
@@ -1281,7 +1294,7 @@ run_rar_script() {
         rar_make_placeholders "$list" "$SOURCE_TMP"
         mkdir -p "$(dirname "$extracted")" 2>/dev/null || true
         if ! "$UNRAR_BIN" e -so "$rar" "$entry" > "$extracted" 2>"$WORK_DIR/unrar_err.txt"; then
-            if ! "$UNRAR_BIN" e -y -o"$SOURCE_TMP" "$rar" "$entry" >/dev/null 2>>"$WORK_DIR/unrar_err.txt"; then
+            if ! "$UNRAR_BIN" x -y -o"$SOURCE_TMP" "$rar" "$entry" >/dev/null 2>>"$WORK_DIR/unrar_err.txt"; then
                 err "cannot read $entry from archive"
                 sed 's/^/  /' "$WORK_DIR/unrar_err.txt" >&2 2>/dev/null || true
                 return 1
@@ -1312,8 +1325,9 @@ run_rar_script() {
 
 run_rar_payload() {
     local rar=$1 entry=$2 list=$3 total=$4
-    local pbase=${entry##*/}
-    printf 'MODE RAR + %s\n' "$pbase"
+    local pbase=${entry##*/} kind_lbl
+    kind_lbl=$(archive_kind_label "$rar")
+    printf 'MODE %s + %s\n' "$kind_lbl" "$pbase"
     printf 'TARGET_SLOT %s\n' "$CUR_SLOT_LETTER"
     if [ "$RUN_MODE" = "plan" ]; then
         printf 'PAYLOAD flash %s slot=%s (will extract payload from archive)\n' "$entry" "$CUR_SLOT_LETTER"
@@ -1346,8 +1360,9 @@ run_rar_payload() {
 }
 
 run_rar_images() {
-    local rar=$1 list=$2 total=$3
-    printf 'MODE RAR + images\n'
+    local rar=$1 list=$2 total=$3 kind_lbl=""
+    kind_lbl=$(archive_kind_label "$rar")
+    printf 'MODE %s + images\n' "$kind_lbl"
     printf 'TARGET_SLOT %s\n' "$CUR_SLOT_LETTER"
     if [ "$RUN_MODE" = "plan" ]; then
         local path size base lb part
@@ -1375,8 +1390,9 @@ run_rar_images() {
     check_space_for_rar "$rar" "$need" || return 1
     printf 'Extracting archive to %s\n' "$SOURCE_TMP"
     if ! "$UNRAR_BIN" x -y -o"$SOURCE_TMP" "$rar" > "$WORK_DIR/unrar.log" 2>&1; then
-        err "archive extraction failed"
+        err "archive extraction failed ($rar)"
         tail -n 20 "$WORK_DIR/unrar.log" >&2 2>/dev/null || true
+        rm -rf "$SOURCE_TMP" 2>/dev/null || true
         return 1
     fi
     local imgdir="$SOURCE_TMP"
@@ -1450,7 +1466,7 @@ run_target() {
     local base=${input##*/}
     local lb=${base,,}
     case "$lb" in
-        *.rar)
+        *.rar|*.7z)
             run_rar "$input"
             ;;
         *.sh|*.bat)

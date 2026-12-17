@@ -551,6 +551,31 @@ def layer2(img):
         check(2, f"script {p} present",
               ent is not None and ent[0].startswith(b"#!"),
               "shebang" if ent else "missing")
+    pxml_text = text_of("twres/portrait.xml")
+    if pxml_text:
+        import xml.etree.ElementTree as ET
+        try:
+            root_el = ET.fromstring(pxml_text)
+            xml_ok = True
+        except Exception as e:
+            root_el = None
+            xml_ok = False
+        check(2, "twres/portrait.xml is valid XML", xml_ok)
+        if root_el is not None:
+            pick = next((el for el in root_el.findall(".//page")
+                         if el.get("name") == "flash_folder_pick"), None)
+            fs_el = pick.find("fileselector") if pick is not None else None
+            flt = fs_el.find("filter").get("extn", "") if fs_el is not None and fs_el.find("filter") is not None else ""
+            path_var = fs_el.find("path").get("name", "") if fs_el is not None and fs_el.find("path") is not None else ""
+            data_var = fs_el.find("data").get("name", "") if fs_el is not None and fs_el.find("data") is not None else ""
+            has_sel = pick is not None and any(
+                a.text == "select_storage" for a in pick.findall(".//action[@function='overlay']")
+            ) and any(
+                a.text == "tw_back=flash_folder_pick" for a in pick.findall(".//action[@function='set']")
+            )
+            check(2, "flash_folder_pick includes .7z filter & wires select_storage",
+                  ".7z" in flt and path_var == "tw_zip_location" and data_var == "tw_ff_pick_full" and has_sel,
+                  f"extn={flt!r} path={path_var!r} data={data_var!r} sel={has_sel}")
 
 
 # ---------------------------------------------------------------- layer 3

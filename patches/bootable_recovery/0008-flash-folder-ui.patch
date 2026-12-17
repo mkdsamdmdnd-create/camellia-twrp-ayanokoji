@@ -30,16 +30,16 @@
 +
 +			<text style="text_m">
 +				<placement x="%col1_x_header%" y="%row4_header_y%"/>
-+				<text>Select any .img inside the target folder, or a .rar / .sh / .bat (%tw_storage_display_name%)</text>
++				<text>Select any .img inside the target folder, or a .rar / .7z / .sh / .bat (%tw_storage_display_name%)</text>
 +			</text>
 +
 +			<template name="sort_options"/>
 +
 +			<fileselector>
 +				<placement x="%indent%" y="%row3_y%" w="%content_width%" h="%fileselector_install_height%"/>
-+				<text>%tw_ff_pick_path%</text>
-+				<filter extn=".img;.rar;.sh;.bat" folders="1" files="1"/>
-+				<path name="tw_ff_pick_path" default="/sdcard"/>
++				<text>%tw_zip_location%</text>
++				<filter extn=".img;.rar;.7z;.sh;.bat;.IMG;.RAR;.7Z;.SH;.BAT" folders="1" files="1"/>
++				<path name="tw_zip_location" default="/sdcard"/>
 +				<data name="tw_ff_pick_full"/>
 +				<selection name="tw_ff_pick_name"/>
 +			</fileselector>
@@ -121,7 +121,7 @@
 +					<action function="set">tw_action_param=/system/bin/fb_script_runner.sh exec "%tw_ff_pick_full%"</action>
 +					<action function="set">tw_has_action2=0</action>
 +					<action function="set">tw_action_text1=Executing Smart Flash...</action>
-+					<action function="set">tw_action_text2=RAR / fastboot script / 8-worker batch</action>
++					<action function="set">tw_action_text2=RAR / 7z / fastboot script / 8-worker batch</action>
 +					<action function="set">tw_complete_text1=Smart Flash Complete</action>
 +					<action function="page">action_page</action>
 +				</actions>
