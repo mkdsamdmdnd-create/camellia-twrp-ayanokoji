@@ -43,8 +43,11 @@ TARGET_PATH=""
 GETVAR_VAR=""
 CUR_SLOT_LETTER=a
 CUR_SLOT_SUFFIX=_a
+FF_THREADS=${FF_THREADS:-8}
 WORK_DIR=""
 SOURCE_TMP=""
+EXTRACT_DIR=""
+EXTRACT_REASON=""
 QUEUE_FILE=""
 SCRIPT_DIR=""
 HAD_ERROR=0
@@ -57,6 +60,9 @@ declare -a SHIM_ARGS=()
 cleanup() {
     if [ -n "${SOURCE_TMP:-}" ] && [ -d "$SOURCE_TMP" ]; then
         rm -rf "$SOURCE_TMP" 2>/dev/null || true
+    fi
+    if [ -n "${EXTRACT_DIR:-}" ] && [ -d "$EXTRACT_DIR" ]; then
+        rm -rf "$EXTRACT_DIR" 2>/dev/null || true
     fi
     if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR" 2>/dev/null || true
@@ -291,16 +297,73 @@ make_work_dir() {
     fi
 }
 
-make_source_tmp() {
-    local archive=$1
-    local adir=""
+fb_dir_is_mounted() {
+    local d=$1
+    if [ -n "$FB_ROOT" ]; then
+        [ -d "$d" ]
+        return $?
+    fi
+    [ -d "$d" ] || return 1
+    local rp=""
+    rp=$(cd "$d" 2>/dev/null && pwd -P) || rp=$d
+    case "$rp" in
+        /data|/data/*) grep -qE '[[:space:]]/data[[:space:]]' /proc/mounts 2>/dev/null ;;
+        /sdcard|/sdcard/*) grep -qE '[[:space:]]/(sdcard|data)[[:space:]]' /proc/mounts 2>/dev/null ;;
+        *) return 0 ;;
+    esac
+}
+
+prepare_extract_dir() {
+    local archive=$1 need=$2
+    local adir="" cand="" chosen="" reason=""
     adir=$(cd "$(dirname "$archive")" 2>/dev/null && pwd) || adir=$(dirname "$archive")
-    SOURCE_TMP="${adir%/}/.twrp_extract_$$"
+    local -a cands=()
+    if [ -n "$FB_ROOT" ]; then
+        cands=("${FB_ROOT%/}/sdcard" "${FB_ROOT%/}/data/media/0")
+    else
+        cands=("/sdcard" "/data/media/0")
+    fi
+    local sd_unavail=0 sd_nospace=0
+    for cand in "${cands[@]}"; do
+        if ! fb_dir_is_mounted "$cand"; then
+            sd_unavail=1
+            continue
+        fi
+        if ! mkdir -p "$cand/.twrp_probe_$$" 2>/dev/null; then
+            sd_unavail=1
+            continue
+        fi
+        rmdir "$cand/.twrp_probe_$$" 2>/dev/null || true
+        if "$FF_BIN" space "$cand" "$need" > "$WORK_DIR/space.out" 2>&1; then
+            chosen=$cand
+            reason="fast internal storage"
+            break
+        else
+            sd_nospace=1
+        fi
+    done
+    if [ -z "$chosen" ]; then
+        if ! "$FF_BIN" space "$adir" "$need" > "$WORK_DIR/space.out" 2>&1; then
+            sed 's/^/  /' "$WORK_DIR/space.out" >&2 2>/dev/null || cat "$WORK_DIR/space.out" >&2
+            err "not enough free space to extract $archive (need $need bytes)"
+            return 1
+        fi
+        chosen=$adir
+        if [ "$sd_nospace" = 1 ]; then
+            reason="fallback: insufficient space on /sdcard"
+        else
+            reason="fallback: /sdcard unmounted or not writable"
+        fi
+    fi
+    SOURCE_TMP="${chosen%/}/.twrp_extract_$$"
+    EXTRACT_DIR=$SOURCE_TMP
+    EXTRACT_REASON=$reason
     rm -rf "$SOURCE_TMP" 2>/dev/null || true
     if ! mkdir -p "$SOURCE_TMP" 2>/dev/null; then
-        err "cannot create extraction directory on archive storage: $SOURCE_TMP"
-        exit 1
+        err "cannot create extraction directory: $SOURCE_TMP"
+        return 1
     fi
+    return 0
 }
 
 # ---------------- archive helpers ----------------
@@ -377,11 +440,11 @@ rar_make_placeholders() {
 
 check_space_for_rar() {
     local archive=$1 need=$2
-    local adir=""
-    adir=$(dirname "$archive")
-    if ! "$FF_BIN" space "$adir" "$need" > "$WORK_DIR/space.out" 2>&1; then
+    local tdir=${EXTRACT_DIR:-}
+    [ -z "$tdir" ] && tdir=$(dirname "$archive") || tdir=$(dirname "$tdir")
+    if ! "$FF_BIN" space "$tdir" "$need" > "$WORK_DIR/space.out" 2>&1; then
         sed 's/^/  /' "$WORK_DIR/space.out" >&2 2>/dev/null || cat "$WORK_DIR/space.out" >&2
-        err "not enough free space on archive storage to extract $archive (need $need bytes)"
+        err "not enough free space on $tdir to extract $archive (need $need bytes)"
         return 1
     fi
     return 0
@@ -638,12 +701,21 @@ fb_classify_path() {
 }
 
 fb_source_storage_kind() {
-    local kind=""
-    kind=$(fb_classify_path "$TARGET_PATH")
-    if [ "$kind" = "other" ] && [ -n "$SCRIPT_DIR" ]; then
-        kind=$(fb_classify_path "$SCRIPT_DIR")
+    local p k any_ext=0
+    for p in "$TARGET_PATH" "$EXTRACT_DIR" "$SOURCE_TMP" "$SCRIPT_DIR"; do
+        [ -z "$p" ] && continue
+        k=$(fb_classify_path "$p")
+        if [ "$k" = "internal" ]; then
+            printf 'internal'
+            return 0
+        fi
+        [ "$k" = "external" ] && any_ext=1
+    done
+    if [ "$any_ext" = 1 ]; then
+        printf 'external'
+    else
+        printf 'other'
     fi
-    printf '%s' "$kind"
 }
 
 fb_umount_part() {
@@ -841,7 +913,7 @@ handle_flash() {
     if [ "$base" = "userdata" ]; then
         printf 'WARNING: userdata will be wiped\n'
         if [ "$(fb_source_storage_kind)" = "internal" ]; then
-            printf 'DEFERRED: userdata wipe/flash (source is on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+            printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
             return 0
         fi
     fi
@@ -911,7 +983,7 @@ handle_erase() {
     if [ "$base" = "userdata" ]; then
         printf 'WARNING: userdata will be wiped (clean data format)\n'
         if [ "$(fb_source_storage_kind)" = "internal" ]; then
-            printf 'DEFERRED: userdata wipe/flash (source is on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+            printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
             return 0
         fi
         printf 'ERASE %s\n' "$part"
@@ -959,7 +1031,7 @@ handle_format() {
     if [ "$base" = "userdata" ]; then
         printf 'WARNING: userdata will be wiped (clean data format)\n'
         if [ "$(fb_source_storage_kind)" = "internal" ]; then
-            printf 'DEFERRED: userdata wipe/flash (source is on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+            printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
             return 0
         fi
     fi
@@ -990,7 +1062,7 @@ handle_wipe() {
     printf 'WARNING: userdata will be wiped (clean data format)\n'
     printf 'WARNING: metadata will be wiped (raw erase)\n'
     if [ "$src_kind" = "internal" ]; then
-        printf 'DEFERRED: userdata wipe/flash (source is on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+        printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
     else
         printf 'ERASE userdata\n'
     fi
@@ -1291,10 +1363,11 @@ run_rar_script() {
     [[ "${base,,}" == *.bat ]] && kind=bat
     local extracted="$SOURCE_TMP/$entry"
     if [ "$RUN_MODE" = "plan" ]; then
+        printf 'Extraction target: %s (%s)\n' "$SOURCE_TMP" "$EXTRACT_REASON"
         rar_make_placeholders "$list" "$SOURCE_TMP"
         mkdir -p "$(dirname "$extracted")" 2>/dev/null || true
-        if ! "$UNRAR_BIN" e -so "$rar" "$entry" > "$extracted" 2>"$WORK_DIR/unrar_err.txt"; then
-            if ! "$UNRAR_BIN" x -y -o"$SOURCE_TMP" "$rar" "$entry" >/dev/null 2>>"$WORK_DIR/unrar_err.txt"; then
+        if ! "$UNRAR_BIN" e -so "-mmt=$FF_THREADS" "$rar" "$entry" > "$extracted" 2>"$WORK_DIR/unrar_err.txt"; then
+            if ! "$UNRAR_BIN" x -y "-mmt=$FF_THREADS" -o"$SOURCE_TMP" "$rar" "$entry" >/dev/null 2>>"$WORK_DIR/unrar_err.txt"; then
                 err "cannot read $entry from archive"
                 sed 's/^/  /' "$WORK_DIR/unrar_err.txt" >&2 2>/dev/null || true
                 return 1
@@ -1303,9 +1376,9 @@ run_rar_script() {
     else
         local need=$((total + total / 100 + 16777216))
         check_space_for_rar "$rar" "$need" || return 1
-        printf 'Extracting archive to %s\n' "$SOURCE_TMP"
-        if ! "$UNRAR_BIN" x -y -o"$SOURCE_TMP" "$rar" > "$WORK_DIR/unrar.log" 2>&1; then
-            err "malformed or truncated RAR archive ($rar): extraction failed"
+        printf 'Extracting archive to %s (%s)\n' "$SOURCE_TMP" "$EXTRACT_REASON"
+        if ! "$UNRAR_BIN" x -y "-mmt=$FF_THREADS" -o"$SOURCE_TMP" "$rar" > "$WORK_DIR/unrar.log" 2>&1; then
+            err "malformed or truncated archive ($rar): extraction failed"
             tail -n 20 "$WORK_DIR/unrar.log" >&2 2>/dev/null || true
             rm -rf "$SOURCE_TMP" 2>/dev/null || true
             return 1
@@ -1330,6 +1403,7 @@ run_rar_payload() {
     printf 'MODE %s + %s\n' "$kind_lbl" "$pbase"
     printf 'TARGET_SLOT %s\n' "$CUR_SLOT_LETTER"
     if [ "$RUN_MODE" = "plan" ]; then
+        printf 'Extraction target: %s (%s)\n' "$SOURCE_TMP" "$EXTRACT_REASON"
         printf 'PAYLOAD flash %s slot=%s (will extract payload from archive)\n' "$entry" "$CUR_SLOT_LETTER"
         return 0
     fi
@@ -1338,9 +1412,9 @@ run_rar_payload() {
     if [ -z "$psize" ]; then psize=$total; fi
     local need=$((psize + psize / 100 + 16777216))
     check_space_for_rar "$rar" "$need" || return 1
-    printf 'Extracting %s to %s\n' "$entry" "$SOURCE_TMP"
-    if ! "$UNRAR_BIN" e -y -o"$SOURCE_TMP" "$rar" "$entry" > "$WORK_DIR/unrar.log" 2>&1; then
-        err "malformed or truncated RAR archive ($rar): payload extraction failed"
+    printf 'Extracting %s to %s (%s)\n' "$entry" "$SOURCE_TMP" "$EXTRACT_REASON"
+    if ! "$UNRAR_BIN" e -y "-mmt=$FF_THREADS" -o"$SOURCE_TMP" "$rar" "$entry" > "$WORK_DIR/unrar.log" 2>&1; then
+        err "malformed or truncated archive ($rar): payload extraction failed"
         tail -n 20 "$WORK_DIR/unrar.log" >&2 2>/dev/null || true
         rm -rf "$SOURCE_TMP" 2>/dev/null || true
         return 1
@@ -1365,6 +1439,7 @@ run_rar_images() {
     printf 'MODE %s + images\n' "$kind_lbl"
     printf 'TARGET_SLOT %s\n' "$CUR_SLOT_LETTER"
     if [ "$RUN_MODE" = "plan" ]; then
+        printf 'Extraction target: %s (%s)\n' "$SOURCE_TMP" "$EXTRACT_REASON"
         local path size base lb part
         while IFS=$'\t' read -r path size; do
             [ -z "$path" ] && continue
@@ -1388,8 +1463,8 @@ run_rar_images() {
     fi
     local need=$((total + total / 100 + 16777216))
     check_space_for_rar "$rar" "$need" || return 1
-    printf 'Extracting archive to %s\n' "$SOURCE_TMP"
-    if ! "$UNRAR_BIN" x -y -o"$SOURCE_TMP" "$rar" > "$WORK_DIR/unrar.log" 2>&1; then
+    printf 'Extracting archive to %s (%s)\n' "$SOURCE_TMP" "$EXTRACT_REASON"
+    if ! "$UNRAR_BIN" x -y "-mmt=$FF_THREADS" -o"$SOURCE_TMP" "$rar" > "$WORK_DIR/unrar.log" 2>&1; then
         err "archive extraction failed ($rar)"
         tail -n 20 "$WORK_DIR/unrar.log" >&2 2>/dev/null || true
         rm -rf "$SOURCE_TMP" 2>/dev/null || true
@@ -1418,13 +1493,11 @@ run_rar() {
         err "archive extractor not found: $UNRAR_BIN"
         return 1
     fi
-    make_source_tmp "$rar"
     local slt="$WORK_DIR/rar_slt.txt"
     local list="$WORK_DIR/rar_list.tsv"
     if ! "$UNRAR_BIN" l -slt "$rar" > "$slt" 2>"$WORK_DIR/rar_err.txt"; then
         err "malformed or truncated RAR archive ($rar): cannot list contents"
         sed 's/^/  /' "$WORK_DIR/rar_err.txt" >&2 2>/dev/null || true
-        rm -rf "$SOURCE_TMP" 2>/dev/null || true
         return 1
     fi
     rar_parse_list "$slt" "$list"
@@ -1438,6 +1511,13 @@ run_rar() {
     local script="" payload=""
     script=$(rar_find_script "$list") || script=""
     payload=$(rar_find_payload "$list") || payload=""
+    local size_base=$total
+    if [ -z "$script" ] && [ -n "$payload" ]; then
+        size_base=$(awk -F '\t' -v e="$payload" '$1 == e { print $2; exit }' "$list")
+        [ -z "$size_base" ] && size_base=$total
+    fi
+    local need=$((size_base + size_base / 100 + 16777216))
+    prepare_extract_dir "$rar" "$need" || return 1
     if [ -n "$script" ]; then
         run_rar_script "$rar" "$script" "$list" "$total"
     elif [ -n "$payload" ]; then

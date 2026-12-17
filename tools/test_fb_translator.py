@@ -482,7 +482,7 @@ fastboot -w
         out_sd_p = res_sd_p.stdout + res_sd_p.stderr
         check("/sdcard plan warns userdata wipe (4x)", out_sd_p.count("WARNING: userdata will be wiped") == 4)
         check("/sdcard plan defers userdata (4x)",
-              out_sd_p.count("DEFERRED: userdata wipe/flash (source is on /sdcard") == 4)
+              out_sd_p.count("DEFERRED: userdata wipe/flash (working files are on /sdcard") == 4)
 
         res_sd_e = run_runner(tools, r6, "exec", sd_sh)
         out_sd_e = res_sd_e.stdout + res_sd_e.stderr
@@ -641,6 +641,117 @@ fi
                   not any(n.startswith(".twrp_extract_") for n in os.listdir(sz_store)))
         else:
             print("[SKIP] system 7z not found for .7z archive test")
+
+        # ---- 9. External archive -> prefers /sdcard internal extraction + -mmt=8 + userdata deferral + fallback ----
+        base_arch_tool = sevenz_bin if sevenz_bin else tools["unrar"]
+        spy_unrar = os.path.join(td, "spy_unrar")
+        open(spy_unrar, "w").write(
+            f"#!/usr/bin/env bash\necho \"unrar $*\" >> \"{tools['tool_log']}\"\nexec \"{base_arch_tool}\" \"$@\"\n"
+        )
+        os.chmod(spy_unrar, 0o755)
+        tools_spy = dict(tools, unrar=spy_unrar)
+
+        r11 = os.path.join(td, "root11")
+        bn11 = make_root(r11)
+        os.makedirs(os.path.join(r11, "sdcard"), exist_ok=True)
+        sd11 = os.path.join(r11, "sdcard1", "roms")
+        os.makedirs(sd11, exist_ok=True)
+        boot11 = os.urandom(256 * 1024)
+        ud11 = os.urandom(256 * 1024)
+        arch11_src = os.path.join(td, "arch11_src")
+        os.makedirs(os.path.join(arch11_src, "images"), exist_ok=True)
+        open(os.path.join(arch11_src, "images", "boot.img"), "wb").write(boot11)
+        open(os.path.join(arch11_src, "images", "userdata.img"), "wb").write(ud11)
+        open(os.path.join(arch11_src, "flash_all.sh"), "w").write(
+            "#!/bin/bash\nfastboot flash boot images/boot.img\nfastboot flash userdata images/userdata.img\n"
+        )
+        if sevenz_bin:
+            arch11 = os.path.join(sd11, "ext_rom.7z")
+            subprocess.run([sevenz_bin, "a", arch11, "flash_all.sh", "images"], cwd=arch11_src, capture_output=True, check=True)
+        else:
+            arch11 = os.path.join(sd11, "ext_rom.rar")
+            make_rar5(arch11, [
+                ("flash_all.sh", open(os.path.join(arch11_src, "flash_all.sh"), "rb").read()),
+                ("images/boot.img", boot11),
+                ("images/userdata.img", ud11),
+            ])
+
+        log_b11 = len(open(tools["tool_log"]).read())
+        res11_p = run_runner(tools_spy, r11, "plan", arch11, slot="_a")
+        out11_p = res11_p.stdout + res11_p.stderr
+        check("sdcard1->sdcard plan prefers internal /sdcard + defers userdata",
+              res11_p.returncode == 0 and
+              "/sdcard/.twrp_extract_" in out11_p and
+              "(fast internal storage)" in out11_p and
+              "WARNING: userdata will be wiped" in out11_p and
+              "DEFERRED: userdata wipe/flash (working files are on /sdcard" in out11_p,
+              out11_p.strip()[:300])
+        check("sdcard1->sdcard plan cleans /sdcard/.twrp_extract_*",
+              not any(n.startswith(".twrp_extract_") for n in os.listdir(os.path.join(r11, "sdcard"))))
+
+        res11_e = run_runner(tools_spy, r11, "exec", arch11, slot="_a")
+        out11_e = res11_e.stdout + res11_e.stderr
+        log_a11 = open(tools["tool_log"]).read()[log_b11:]
+        check("sdcard1->sdcard exec exits 0 & extracts to /sdcard",
+              res11_e.returncode == 0 and "Extracting archive to " in out11_e and
+              "/sdcard/.twrp_extract_" in out11_e and "(fast internal storage)" in out11_e,
+              out11_e.strip()[:300])
+        check("7zz/unrar receives -mmt=8 multi-threading flag", "-mmt=8" in log_a11)
+        check("sdcard1->sdcard exec flashes boot_a byte-for-byte",
+              open(os.path.join(bn11, "boot_a"), "rb").read(len(boot11)) == boot11)
+        check("sdcard1->sdcard exec skips userdata while working on /sdcard",
+              open(os.path.join(bn11, "userdata"), "rb").read(len(ud11)) == b"\x00" * len(ud11) and
+              "umount /data" not in log_a11)
+        check("sdcard1->sdcard exec cleans /sdcard/.twrp_extract_*",
+              not any(n.startswith(".twrp_extract_") for n in os.listdir(os.path.join(r11, "sdcard"))))
+
+        # Fallback case 1: /sdcard lacks free space -> falls back to /sdcard1, unmounts /data, flashes userdata
+        r12 = os.path.join(td, "root12")
+        bn12 = make_root(r12)
+        sd12_internal = os.path.join(r12, "sdcard")
+        os.makedirs(sd12_internal, exist_ok=True)
+        sd12_ext = os.path.join(r12, "sdcard1", "roms")
+        os.makedirs(sd12_ext, exist_ok=True)
+        arch12 = os.path.join(sd12_ext, os.path.basename(arch11))
+        shutil.copy2(arch11, arch12)
+        ff_full_sd = os.path.join(td, "ff_full_sd")
+        open(ff_full_sd, "w").write(
+            f"#!/usr/bin/env bash\n"
+            f"if [ \"${{1:-}}\" = \"space\" ] && [ \"${{2:-}}\" = \"{sd12_internal}\" ]; then\n"
+            f"  echo 'space: INSUFFICIENT' >&2; exit 1\n"
+            f"fi\n"
+            f"exec \"{tools['ff']}\" \"$@\"\n"
+        )
+        os.chmod(ff_full_sd, 0o755)
+        tools_full_sd = dict(tools_spy, ff=ff_full_sd)
+        log_b12 = len(open(tools["tool_log"]).read())
+        res12_e = run_runner(tools_full_sd, r12, "exec", arch12, slot="_a")
+        out12_e = res12_e.stdout + res12_e.stderr
+        log_a12 = open(tools["tool_log"]).read()[log_b12:]
+        check("full /sdcard falls back to /sdcard1 & flashes userdata after umount /data",
+              res12_e.returncode == 0 and
+              "fallback: insufficient space on /sdcard" in out12_e and
+              "/sdcard1/roms/.twrp_extract_" in out12_e and
+              "umount /data" in log_a12 and
+              open(os.path.join(bn12, "userdata"), "rb").read(len(ud11)) == ud11,
+              out12_e.strip()[:300])
+        check("fallback cleans /sdcard1 .twrp_extract_*",
+              not any(n.startswith(".twrp_extract_") for n in os.listdir(sd12_ext)))
+
+        # Fallback case 2: /sdcard unmounted/missing -> falls back to /sdcard1 cleanly
+        r13 = os.path.join(td, "root13")
+        bn13 = make_root(r13)
+        sd13_ext = os.path.join(r13, "sdcard1", "roms")
+        os.makedirs(sd13_ext, exist_ok=True)
+        arch13 = os.path.join(sd13_ext, os.path.basename(arch11))
+        shutil.copy2(arch11, arch13)
+        res13_p = run_runner(tools_spy, r13, "plan", arch13, slot="_a")
+        out13_p = res13_p.stdout + res13_p.stderr
+        check("unmounted /sdcard falls back cleanly with reason in plan",
+              res13_p.returncode == 0 and
+              "fallback: /sdcard unmounted or not writable" in out13_p and
+              "/sdcard1/roms/.twrp_extract_" in out13_p,
+              out13_p.strip()[:250])
 
     finally:
         if keep:
