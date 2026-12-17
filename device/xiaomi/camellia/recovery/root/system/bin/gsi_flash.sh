@@ -163,6 +163,9 @@ inspect_img_header() {
     [ "${sz:-0}" -ge 2048 ] || return 1
     local m0 m1080 m4096
     m0=$(hex_at "$f" 0 4)
+    case "$m0" in
+        414e4452|564e4452|41564230|d00dfeed|43724155) return 1 ;; # ANDROID!, VNDRBOOT, AVB0, DTB, CrAU
+    esac
     if [ "$m0" = "3aff26ed" ]; then
         local blk_sz total_blks
         blk_sz=$(u32_le_at "$f" 12)
@@ -176,6 +179,16 @@ inspect_img_header() {
         m4096=$(hex_at "$f" 4096 4)
         # Reject super/liblp geometry misnamed as .img
         [ "$m4096" = "67446c61" ] || [ "$m4096" = "616c4467" ] && return 1
+        # Reject non-system partition ext4 labels / last_mounted paths
+        local vol="" mnt=""
+        vol=$(dd if="$f" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\000' | tr '[:upper:]' '[:lower:]')
+        mnt=$(dd if="$f" bs=1 skip=1160 count=64 2>/dev/null | tr -d '\000' | tr '[:upper:]' '[:lower:]')
+        case "$vol" in
+            vendor*|product*|system_ext*|odm*|userdata|data|metadata|persist|cache) return 1 ;;
+        esac
+        case "$mnt" in
+            /vendor*|/product*|/system_ext*|/odm*|/data*|/metadata*|/persist*|/cache*) return 1 ;;
+        esac
         echo "ext4 $sz"
         return 0
     fi
@@ -260,25 +273,53 @@ inspect_source() {
     return 0
 }
 
+peek_compressed_magic_ok() {
+    local src=$1 lb=${1,,}
+    local tmp_hdr="/tmp/gsi_probe_hdr_$$.bin"
+    rm -f "$tmp_hdr" 2>/dev/null || true
+    if archive_tool_avail; then
+        "$SEVENZ_BIN" e -y -so "$src" 2>/dev/null | dd of="$tmp_hdr" bs=4096 count=2 2>/dev/null || true
+    elif [[ "$lb" == *.gz ]] && command -v gzip >/dev/null 2>&1; then
+        gzip -dc "$src" 2>/dev/null | dd of="$tmp_hdr" bs=4096 count=2 2>/dev/null || true
+    fi
+    if [ ! -s "$tmp_hdr" ]; then
+        rm -f "$tmp_hdr" 2>/dev/null || true
+        return 1
+    fi
+    local ok=1 m0 m1080
+    m0=$(hex_at "$tmp_hdr" 0 4)
+    m1080=$(hex_at "$tmp_hdr" 1080 2)
+    if [ "$m0" = "3aff26ed" ] || [ "$m1080" = "53ef" ]; then
+        ok=0
+    fi
+    rm -f "$tmp_hdr" 2>/dev/null || true
+    return "$ok"
+}
+
 cmd_probe() {
     local src=${1:-}
     [ -f "$src" ] || return 1
     local base=${src##*/} lb=${src,,}
     case "$lb" in
+        *.tar.xz|*.tar.gz|*.tgz)
+            return 1
+            ;;
         *.img.xz|*.img.gz)
-            inspect_source "$src" >/dev/null
+            local meta=""
+            meta=$(inspect_source "$src") || return 1
+            local rest=${meta#* }
+            local sz=${rest%% *}
+            [ "${sz:-0}" -ge "$GSI_MIN_BYTES" ] || return 1
+            peek_compressed_magic_ok "$src"
             return $?
             ;;
         *.7z)
             local meta=""
             meta=$(inspect_source "$src") || return 1
             local rest=${meta#* }
-            local sz=${rest%% *} entry=${rest#* }
-            if [ "${sz:-0}" -ge "$GSI_MIN_BYTES" ]; then return 0; fi
-            case "${entry,,}" in
-                *gsi*|*system*|*superior*|*lineage*|*aosp*) [ "${sz:-0}" -ge 1048576 ] && return 0 ;;
-            esac
-            return 1
+            local sz=${rest%% *}
+            [ "${sz:-0}" -ge "$GSI_MIN_BYTES" ] || return 1
+            return 0
             ;;
         *.img)
             is_known_non_gsi_img_name "$base" && [ "${base,,}" != "system.img" ] && return 1
@@ -286,19 +327,15 @@ cmd_probe() {
             meta=$(inspect_source "$src") || return 1
             local rest=${meta#* }
             local sz=${rest%% *}
+            [ "${sz:-0}" -ge "$GSI_MIN_BYTES" ] || return 1
             if [ "${base,,}" = "system.img" ]; then
                 local dir=""
                 dir=$(dirname "$src")
                 if [ -f "$dir/boot.img" ] || [ -f "$dir/super.img" ]; then
                     return 1
                 fi
-                return 0
             fi
-            if [ "${sz:-0}" -ge "$GSI_MIN_BYTES" ]; then return 0; fi
-            case "${base,,}" in
-                *gsi*|*superior*|*lineage*|*aosp*) [ "${sz:-0}" -ge 1048576 ] && return 0 ;;
-            esac
-            return 1
+            return 0
             ;;
     esac
     return 1

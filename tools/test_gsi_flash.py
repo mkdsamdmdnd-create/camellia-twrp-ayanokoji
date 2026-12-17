@@ -25,7 +25,8 @@ GSI_SCRIPT = os.path.join(REPO_ROOT, "device", "xiaomi", "camellia", "recovery",
 LPMETA_SCRIPT = os.path.join(REPO_ROOT, "device", "xiaomi", "camellia", "recovery", "root", "system", "bin", "lpmeta")
 VBMETA_SCRIPT = os.path.join(REPO_ROOT, "device", "xiaomi", "camellia", "recovery", "root", "system", "bin", "vbmeta-flash.sh")
 FF_SRC = os.path.join(REPO_ROOT, "device", "xiaomi", "camellia", "tools", "flash_folder.c")
-PATCH_UI = os.path.join(REPO_ROOT, "patches", "bootable_recovery", "0008-flash-folder-ui.patch")
+PATCH_FF_UI = os.path.join(REPO_ROOT, "patches", "bootable_recovery", "0008-flash-folder-ui.patch")
+PATCH_GSI_UI = os.path.join(REPO_ROOT, "patches", "bootable_recovery", "0009-gsi-flash-ui.patch")
 
 MAX_META = 65536
 HSZ = 256
@@ -272,11 +273,36 @@ exit 0
         with gzip.open(gz_img, "wb") as f:
             f.write(make_ext4_img(1024 * 1024))
 
+        # Tiny 2 MiB raw ext4 image MUST be rejected under default 512 MiB minimum size!
+        self.assertNotEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", gsi_raw]).returncode, 0)
+        self.assertNotEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", gz_img]).returncode, 0)
+
+        # Sparse image declaring >= 512 MiB uncompressed IS accepted under default threshold!
+        big_sparse = os.path.join(cdir, "BigSparseGSI.img")
+        with open(big_sparse, "wb") as f:
+            hdr = struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, 4096, 150000, 1, 0)
+            ch = struct.pack("<HHII", 0xCAC1, 0, 1, 12 + 4096)
+            f.write(hdr + ch + make_ext4_img(4096))
+        self.assertEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", big_sparse]).returncode, 0)
+
+        # Non-system ext4 label/mount_point (e.g. /vendor) MUST be rejected even when >= threshold!
+        vendor_ext4 = bytearray(make_ext4_img(2 * 1024 * 1024))
+        vendor_ext4[1160:1168] = b"/vendor\x00"
+        vendor_labeled = os.path.join(cdir, "renamed_part.img")
+        with open(vendor_labeled, "wb") as f:
+            f.write(vendor_ext4)
+
+        tar_gz = os.path.join(cdir, "logs.tar.gz")
+        with gzip.open(tar_gz, "wb") as f:
+            f.write(b"not an image" * 100)
+
         env = os.environ.copy()
         env["GSI_MIN_BYTES"] = str(1024 * 1024)
         self.assertEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", gsi_raw], env=env).returncode, 0)
         self.assertEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", gsi_sparse], env=env).returncode, 0)
         self.assertEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", gz_img], env=env).returncode, 0)
+        self.assertNotEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", vendor_labeled], env=env).returncode, 0)
+        self.assertNotEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", tar_gz], env=env).returncode, 0)
         self.assertNotEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", boot_img], env=env).returncode, 0)
         self.assertNotEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", bad_img], env=env).returncode, 0)
         self.assertNotEqual(subprocess.run(["bash", GSI_SCRIPT, "probe", cdir], env=env).returncode, 0)
@@ -428,8 +454,21 @@ exit 0
         self.assertFalse(any(n.startswith(".twrp_extract_gsi_") for n in os.listdir(os.path.join(root, "sdcard"))))
 
     def test_ui_patch_clean(self) -> None:
-        res = subprocess.run(["git", "apply", "--numstat", "--summary", PATCH_UI], cwd=REPO_ROOT, capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        for p in (PATCH_FF_UI, PATCH_GSI_UI):
+            res = subprocess.run(["git", "apply", "--numstat", "--summary", p], cwd=REPO_ROOT, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=f"{p}:\n{res.stderr}")
+        ff_txt = open(PATCH_FF_UI, encoding="utf-8").read()
+        gsi_txt = open(PATCH_GSI_UI, encoding="utf-8").read()
+        self.assertNotIn("gsi_flash.sh", ff_txt)
+        self.assertNotIn("flash_gsi_", ff_txt)
+        self.assertNotIn("tw_gsi_", ff_txt)
+        self.assertNotIn(".xz", ff_txt)
+        self.assertNotIn(".gz", ff_txt)
+        self.assertNotIn("flash_folder_confirm", gsi_txt)
+        self.assertNotIn("fb_script_runner.sh", gsi_txt)
+        self.assertNotIn("tw_ff_", gsi_txt)
+        for v in ("tw_gsi_pick_path", "tw_gsi_pick_full", "tw_gsi_target_slot", "tw_gsi_disable_avb", "tw_gsi_format_data", "tw_gsi_autoreboot", "tw_gsi_planned"):
+            self.assertIn(v, gsi_txt)
 
 
 if __name__ == "__main__":

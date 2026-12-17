@@ -562,8 +562,10 @@ def layer2(img):
             xml_ok = False
         check(2, "twres/portrait.xml is valid XML", xml_ok)
         if root_el is not None:
+            import xml.etree.ElementTree as ET
             pick = next((el for el in root_el.findall(".//page")
                          if el.get("name") == "flash_folder_pick"), None)
+            pick_xml = ET.tostring(pick, encoding="unicode") if pick is not None else ""
             fs_el = pick.find("fileselector") if pick is not None else None
             flt = fs_el.find("filter").get("extn", "") if fs_el is not None and fs_el.find("filter") is not None else ""
             path_var = fs_el.find("path").get("name", "") if fs_el is not None and fs_el.find("path") is not None else ""
@@ -573,19 +575,54 @@ def layer2(img):
             ) and any(
                 a.text == "tw_back=flash_folder_pick" for a in pick.findall(".//action[@function='set']")
             )
-            check(2, "flash_folder_pick includes .7z/.xz/.gz filter & wires select_storage",
-                  ".7z" in flt and ".xz" in flt and ".gz" in flt and path_var == "tw_zip_location" and data_var == "tw_ff_pick_full" and has_sel,
+            check(2, "flash_folder_pick strictly Smart Flash (no GSI routing, clean filter)",
+                  ".7z" in flt and ".xz" not in flt and ".gz" not in flt
+                  and path_var == "tw_zip_location" and data_var == "tw_ff_pick_full" and has_sel
+                  and "gsi_flash.sh" not in pick_xml and "flash_gsi_confirm" not in pick_xml and "tw_gsi_" not in pick_xml,
                   f"extn={flt!r} path={path_var!r} data={data_var!r} sel={has_sel}")
+
+            gsi_pick = next((el for el in root_el.findall(".//page")
+                             if el.get("name") == "flash_gsi_pick"), None)
+            gp_xml = ET.tostring(gsi_pick, encoding="unicode") if gsi_pick is not None else ""
+            gp_fs = gsi_pick.find("fileselector") if gsi_pick is not None else None
+            gp_flt = gp_fs.find("filter").get("extn", "") if gp_fs is not None and gp_fs.find("filter") is not None else ""
+            gp_path = gp_fs.find("path").get("name", "") if gp_fs is not None and gp_fs.find("path") is not None else ""
+            gp_data = gp_fs.find("data").get("name", "") if gp_fs is not None and gp_fs.find("data") is not None else ""
+            gp_sel = gsi_pick is not None and any(
+                a.text == "select_storage" for a in gsi_pick.findall(".//action[@function='overlay']")
+            ) and any(
+                a.text == "tw_gsi_pick_path=%tw_storage_path%" for a in gsi_pick.findall(".//action[@function='set']")
+            )
+            probe_act = next((el for el in gsi_pick.findall("action")
+                              if any(c.get("var1") == "tw_gsi_pick_full" and c.get("op") == "modified"
+                                     for c in el.findall(".//condition"))), None) if gsi_pick is not None else None
+            probe_sets = [a.text for a in probe_act.findall(".//action")] if probe_act is not None else []
+            resets_before_probe = (
+                "tw_gsi_planned=0" in probe_sets
+                and any("gsi_flash.sh probe" in (s or "") for s in probe_sets)
+                and probe_sets.index("tw_gsi_planned=0") < next(i for i, s in enumerate(probe_sets) if "gsi_flash.sh probe" in (s or ""))
+            )
+            check(2, "flash_gsi_pick isolated & validates without falling through to Smart Flash",
+                  gsi_pick is not None
+                  and ".xz" in gp_flt and ".gz" in gp_flt and ".7z" in gp_flt and ".rar" not in gp_flt and ".sh" not in gp_flt
+                  and gp_path == "tw_gsi_pick_path" and gp_data == "tw_gsi_pick_full" and gp_sel
+                  and resets_before_probe
+                  and "flash_folder_confirm" not in gp_xml and "fb_script_runner.sh" not in gp_xml and "tw_ff_" not in gp_xml,
+                  f"extn={gp_flt!r} path={gp_path!r} data={gp_data!r} sel={gp_sel} reset={resets_before_probe}")
+
             gsi_pg = next((el for el in root_el.findall(".//page")
                            if el.get("name") == "flash_gsi_confirm"), None)
-            gsi_vars = [el.text for el in gsi_pg.findall(".//data") if el.get("variable")] if gsi_pg is not None else []
+            gc_xml = ET.tostring(gsi_pg, encoding="unicode") if gsi_pg is not None else ""
             gsi_chks = [c.get("variable") for c in gsi_pg.findall(".//checkbox/data")] if gsi_pg is not None else []
             gsi_cmds = [a.text or "" for a in gsi_pg.findall(".//action")] if gsi_pg is not None else []
-            check(2, "flash_gsi_confirm page wires slot/vbmeta/wipe/reboot & slider",
+            check(2, "flash_gsi_confirm uses isolated tw_gsi_* vars & slider",
                   gsi_pg is not None
-                  and "tw_gsi_disable_vbmeta" in gsi_chks
-                  and "tw_gsi_wipe_data" in gsi_chks
-                  and "tw_gsi_reboot" in gsi_chks
+                  and "tw_gsi_disable_avb" in gsi_chks
+                  and "tw_gsi_format_data" in gsi_chks
+                  and "tw_gsi_autoreboot" in gsi_chks
+                  and "tw_gsi_target_slot" in gc_xml
+                  and "tw_gsi_planned" in gc_xml
+                  and "tw_ff_" not in gc_xml
                   and gsi_pg.find("slider") is not None
                   and any("gsi_flash.sh flash" in c for c in gsi_cmds),
                   f"chks={gsi_chks}")
