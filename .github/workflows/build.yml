@@ -153,7 +153,7 @@ jobs:
         uses: easimon/maximize-build-space@master
         with:
           root-reserve-mb: 6144
-          swap-size-mb: 8192
+          swap-size-mb: 16384
           build-mount-path: '/twrp-build'
           remove-dotnet: 'false'
           remove-android: 'false'
@@ -165,6 +165,25 @@ jobs:
         run: |
           sudo mkdir -p /twrp-build
           sudo chown -R "$(id -u):$(id -g)" /twrp-build
+          sudo sysctl -w vm.swappiness=20
+          SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+          if [ "${SWAP_MB:-0}" -lt 15360 ]; then
+            NEED_MB=$((16384 - ${SWAP_MB:-0}))
+            MNT_AVAIL=$(df -Pm /mnt 2>/dev/null | awk 'NR==2 {print $4}')
+            BLD_AVAIL=$(df -Pm /twrp-build 2>/dev/null | awk 'NR==2 {print $4}')
+            if [ "${MNT_AVAIL:-0}" -ge "${BLD_AVAIL:-0}" ] && [ "${MNT_AVAIL:-0}" -gt "$((NEED_MB + 2048))" ]; then
+              SWAP_FILE="/mnt/swapfile"
+            else
+              SWAP_FILE="/twrp-build/swapfile"
+            fi
+            if [ ! -e "$SWAP_FILE" ]; then
+              sudo fallocate -l "${NEED_MB}M" "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$NEED_MB" status=none
+              sudo chmod 600 "$SWAP_FILE"
+              sudo mkswap "$SWAP_FILE"
+              sudo swapon "$SWAP_FILE"
+            fi
+          fi
+          swapon --show
           df -h
           free -h
           nproc
@@ -196,20 +215,32 @@ jobs:
           df -h /twrp-build
 
       - name: Build TWRP bootimage for camellia
-        # -j1 finished the successful run in ~51 min, so 90 min was too tight;
-        # -j2 lost the runner heartbeat at ~54 min. Keep -j1 and allow 150 min.
+        # Cap at -j3 (leaving 1 vCPU for Actions Runner.Worker) with GOGC=50 + 16G swap
+        # so soong_build and lld never OOM or starve the runner heartbeat.
         timeout-minutes: 150
         working-directory: /twrp-build
         run: |
           set -o pipefail
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
+          export GOGC=50
+          if [ -x prebuilts/go/linux-x86/bin/go ]; then
+            GO_VER=$(prebuilts/go/linux-x86/bin/go version)
+            echo "Bundled Go: $GO_VER"
+            if printf '%s\n' "$GO_VER" | grep -Eq 'go(1\.(19|[2-9][0-9])|[2-9]\.)'; then
+              export GOMEMLIMIT=10GiB
+              echo "Enabled GOMEMLIMIT=$GOMEMLIMIT"
+            fi
+          fi
+          ulimit -n 65536 || true
           source build/envsetup.sh
           lunch twrp_camellia-eng
-          # Leave 1 vCPU (and its RAM share) for the Actions runner agent and
-          # loop-swap I/O. -j$(nproc) starved the heartbeat during lld linking.
+          NPROC=$(nproc)
+          JOBS=$((NPROC > 1 ? NPROC - 1 : 1))
+          [ "$JOBS" -gt 3 ] && JOBS=3
+          echo "Building with -j${JOBS} (nproc=${NPROC}), GOGC=${GOGC}, GOMEMLIMIT=${GOMEMLIMIT:-unset}"
           free -h
-          mka bootimage -j1
+          SHOW_COMMANDS=false nice -n 5 mka bootimage -j"${JOBS}"
           df -h /twrp-build
 
       - name: Package & verify compiled boot.img
