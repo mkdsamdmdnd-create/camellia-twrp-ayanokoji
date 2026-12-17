@@ -167,42 +167,30 @@ jobs:
           sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
           sudo chmod +x /usr/local/bin/repo
 
-      - name: Maximize build space and swap on /twrp-build
-        uses: easimon/maximize-build-space@master
-        with:
-          root-reserve-mb: 6144
-          swap-size-mb: 16384
-          build-mount-path: '/twrp-build'
-          remove-dotnet: 'false'
-          remove-android: 'false'
-          remove-haskell: 'false'
-          remove-codeql: 'false'
-          remove-docker-images: 'false'
-
-      - name: Prepare build directory & check system resources
+      - name: Configure /twrp-build and 16G swap (avoid loop-LVM root exhaustion)
         run: |
-          sudo mkdir -p /twrp-build
-          sudo chown -R "$(id -u):$(id -g)" /twrp-build
-          sudo sysctl -w vm.swappiness=20
-          SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
-          if [ "${SWAP_MB:-0}" -lt 15360 ]; then
-            NEED_MB=$((16384 - ${SWAP_MB:-0}))
-            MNT_AVAIL=$(df -Pm /mnt 2>/dev/null | awk 'NR==2 {print $4}')
-            BLD_AVAIL=$(df -Pm /twrp-build 2>/dev/null | awk 'NR==2 {print $4}')
-            if [ "${MNT_AVAIL:-0}" -ge "${BLD_AVAIL:-0}" ] && [ "${MNT_AVAIL:-0}" -gt "$((NEED_MB + 2048))" ]; then
-              SWAP_FILE="/mnt/swapfile"
-            else
-              SWAP_FILE="/twrp-build/swapfile"
-            fi
-            if [ ! -e "$SWAP_FILE" ]; then
-              sudo fallocate -l "${NEED_MB}M" "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$NEED_MB" status=none
-              sudo chmod 600 "$SWAP_FILE"
-              sudo mkswap "$SWAP_FILE"
-              sudo swapon "$SWAP_FILE"
-            fi
+          # Remove default runner swap first so we allocate a single clean 16G swapfile.
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /mnt/swapfile
+          MNT_DEV=$(df -P /mnt 2>/dev/null | awk 'NR==2 {print $1}')
+          ROOT_DEV=$(df -P / 2>/dev/null | awk 'NR==2 {print $1}')
+          MNT_AVAIL_MB=$(df -Pm /mnt 2>/dev/null | awk 'NR==2 {print $4}')
+          if [ "$MNT_DEV" != "$ROOT_DEV" ] && [ "${MNT_AVAIL_MB:-0}" -ge 65536 ]; then
+            sudo mkdir -p /mnt/twrp-build
+            sudo ln -sfn /mnt/twrp-build /twrp-build
+            sudo chown -R "$(id -u):$(id -g)" /mnt/twrp-build
+          else
+            sudo mkdir -p /twrp-build
+            sudo chown -R "$(id -u):$(id -g)" /twrp-build
           fi
+          SWAP_FILE="/mnt/swapfile"
+          sudo fallocate -l 16G "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count=16384 status=none
+          sudo chmod 600 "$SWAP_FILE"
+          sudo mkswap "$SWAP_FILE"
+          sudo swapon "$SWAP_FILE"
+          sudo sysctl -w vm.swappiness=20
           swapon --show
-          df -h
+          df -h / /mnt /twrp-build
           free -h
           nproc
 
@@ -233,8 +221,8 @@ jobs:
           df -h /twrp-build
 
       - name: Build TWRP bootimage for camellia
-        # Cap at -j3 (leaving 1 vCPU for Actions Runner.Worker) with GOGC=50 + 16G swap
-        # so soong_build and lld never OOM or starve the runner heartbeat.
+        # Cap C++ at -j3 and Go/soong_build at GOMAXPROCS=2, GOGC=50 with 16G swap
+        # so Go analysis/GC and kswapd never starve Runner.Worker's heartbeat.
         timeout-minutes: 150
         working-directory: /twrp-build
         run: |
@@ -242,25 +230,31 @@ jobs:
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
           export GOGC=50
-          if [ -x prebuilts/go/linux-x86/bin/go ]; then
-            GO_VER=$(prebuilts/go/linux-x86/bin/go version)
-            echo "Bundled Go: $GO_VER"
-            if printf '%s\n' "$GO_VER" | grep -Eq 'go(1\.(19|[2-9][0-9])|[2-9]\.)'; then
-              export GOMEMLIMIT=10GiB
-              echo "Enabled GOMEMLIMIT=$GOMEMLIMIT"
-            fi
-          fi
+          export GOMAXPROCS=2
           ulimit -n 65536 || true
           source build/envsetup.sh
           lunch twrp_camellia-eng
           NPROC=$(nproc)
           JOBS=$((NPROC > 1 ? NPROC - 1 : 1))
           [ "$JOBS" -gt 3 ] && JOBS=3
-          echo "Building with -j${JOBS} (nproc=${NPROC}), GOGC=${GOGC}, GOMEMLIMIT=${GOMEMLIMIT:-unset}"
+          echo "Building with -j${JOBS} (nproc=${NPROC}), GOGC=${GOGC}, GOMAXPROCS=${GOMAXPROCS}"
           free -h
           renice -n 10 $$ >/dev/null 2>&1 || true
+          (
+            while true; do
+              sleep 60
+              echo "=== HEARTBEAT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h
+              df -h / /mnt
+              ps -eo pid,pcpu,pmem,rss,comm --sort=-rss | head -n 6
+            done
+          ) &
+          MON_PID=$!
+          trap 'kill $MON_PID 2>/dev/null || true' EXIT
           SHOW_COMMANDS=false mka -j"${JOBS}" bootimage
-          df -h /twrp-build
+          kill "$MON_PID" 2>/dev/null || true
+          wait "$MON_PID" 2>/dev/null || true
+          df -h / /mnt /twrp-build
 
       - name: Package & verify compiled boot.img
         run: |
