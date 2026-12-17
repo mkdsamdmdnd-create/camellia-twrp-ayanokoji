@@ -34,6 +34,14 @@ jobs:
 
       - name: Install toolkit dependencies
         run: |
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q 'packages\.microsoft\.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          if grep -q 'packages\.microsoft\.com' /etc/apt/sources.list 2>/dev/null; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
           sudo apt-get update
           sudo apt-get install -y clang make cpio gzip python3 p7zip-full
 
@@ -137,6 +145,14 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q 'packages\.microsoft\.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          if grep -q 'packages\.microsoft\.com' /etc/apt/sources.list 2>/dev/null; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             -o Dpkg::Options::="--force-confdef" \
