@@ -61,16 +61,18 @@ jobs:
               head -n 1 "$s" | grep -q "bash" && bash -n "$s" || sh -n "$s"
             fi
           done
-          python3 -m py_compile work/repack_twrp.py work/repack_camellia.py work/verify_img.py work/src/build_dmremove.py work/src/build_payload_tool.py tools/test_camellia_twrp.py tools/test_flash_folder.py tools/test_fb_translator.py tools/test_lpmeta_regression.py
+          python3 -m py_compile work/repack_twrp.py work/repack_camellia.py work/verify_img.py work/src/build_dmremove.py work/src/build_payload_tool.py tools/test_camellia_twrp.py tools/test_flash_folder.py tools/test_fb_translator.py tools/test_lpmeta_regression.py tools/test_payload_tool.py tools/test_gsi_flash.py
           for p in patches/bootable_recovery/*.patch; do
             git apply --numstat --summary "$p"
           done
 
       - name: Offline Flash / Archive / Fastboot translator tests
         run: |
+          python3 tools/test_payload_tool.py
           python3 tools/test_flash_folder.py
           python3 tools/test_fb_translator.py
           python3 tools/test_lpmeta_regression.py
+          python3 tools/test_gsi_flash.py
 
       - name: Boot & runtime test harness (no phone)
         run: |
@@ -277,6 +279,7 @@ jobs:
               b'system/bin/payload_tool',
               b'system/bin/flash_folder',
               b'system/bin/fb_script_runner.sh',
+              b'system/bin/gsi_flash.sh',
               b'system/bin/fb_shim',
               b'system/bin/7zz',
               b'system/etc/7z-License.txt',

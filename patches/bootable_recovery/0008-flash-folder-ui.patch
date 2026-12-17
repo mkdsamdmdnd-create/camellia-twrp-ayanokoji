@@ -1,6 +1,6 @@
 --- a/gui/theme/common/portrait.xml
 +++ b/gui/theme/common/portrait.xml
-@@ -4011,6 +4011,15 @@
+@@ -4011,6 +4011,16 @@
  						<action function="page">partial_pick_src</action>
  					</actions>
  				</listitem>
@@ -10,13 +10,14 @@
 +						<action function="set">tw_ff_pick_name=</action>
 +						<action function="set">tw_ff_scan_started=0</action>
 +						<action function="set">tw_ff_scanned=0</action>
++						<action function="set">tw_gsi_probe_done=0</action>
 +						<action function="page">flash_folder_pick</action>
 +					</actions>
 +				</listitem>
  				<listitem name="Partition Doctor &amp; Smart Mount">
  					<action function="page">partdoc_menu</action>
  				</listitem>
-@@ -6630,5 +6639,134 @@
+@@ -6630,5 +6640,297 @@
  				</actions>
  			</action>
  		</page>
@@ -25,12 +26,12 @@
 +
 +			<text style="text_l">
 +				<placement x="%col1_x_header%" y="%row3_header_y%"/>
-+				<text>Smart Flash (Folder / RAR / Script)</text>
++				<text>Smart Flash (Folder / RAR / Script / GSI)</text>
 +			</text>
 +
 +			<text style="text_m">
 +				<placement x="%col1_x_header%" y="%row4_header_y%"/>
-+				<text>Select any .img inside the target folder, or a .rar / .7z / .sh / .bat (%tw_storage_display_name%)</text>
++				<text>Pick ROM (.img/.rar/.7z/.sh/.bat) or GSI (.img/.img.xz/.img.gz/.7z) [%tw_storage_display_name%]</text>
 +			</text>
 +
 +			<template name="sort_options"/>
@@ -38,7 +39,7 @@
 +			<fileselector>
 +				<placement x="%indent%" y="%row3_y%" w="%content_width%" h="%fileselector_install_height%"/>
 +				<text>%tw_zip_location%</text>
-+				<filter extn=".img;.rar;.7z;.sh;.bat;.IMG;.RAR;.7Z;.SH;.BAT" folders="1" files="1"/>
++				<filter extn=".img;.xz;.gz;.rar;.7z;.sh;.bat;.IMG;.XZ;.GZ;.RAR;.7Z;.SH;.BAT" folders="1" files="1"/>
 +				<path name="tw_zip_location" default="/sdcard"/>
 +				<data name="tw_ff_pick_full"/>
 +				<selection name="tw_ff_pick_name"/>
@@ -60,6 +61,36 @@
 +				<actions>
 +					<action function="set">tw_ff_scan_started=0</action>
 +					<action function="set">tw_ff_scanned=0</action>
++					<action function="set">tw_gsi_probe_done=0</action>
++					<action function="cmd">/system/bin/gsi_flash.sh probe "%tw_ff_pick_full%"</action>
++					<action function="set">tw_gsi_probe_done=1</action>
++				</actions>
++			</action>
++
++			<action>
++				<conditions>
++					<condition var1="tw_gsi_probe_done" var2="1"/>
++					<condition var1="tw_operation_status" var2="0"/>
++				</conditions>
++				<actions>
++					<action function="set">tw_gsi_probe_done=0</action>
++					<action function="set">tw_gsi_slot=%tw_active_slot%</action>
++					<action function="set">tw_gsi_disable_vbmeta=1</action>
++					<action function="set">tw_gsi_wipe_data=1</action>
++					<action function="set">tw_gsi_reboot=0</action>
++					<action function="set">tw_gsi_plan_started=0</action>
++					<action function="set">tw_gsi_planned=0</action>
++					<action function="page">flash_gsi_confirm</action>
++				</actions>
++			</action>
++
++			<action>
++				<conditions>
++					<condition var1="tw_gsi_probe_done" var2="1"/>
++					<condition var1="tw_operation_status" op="!=" var2="0"/>
++				</conditions>
++				<actions>
++					<action function="set">tw_gsi_probe_done=0</action>
 +					<action function="page">flash_folder_confirm</action>
 +				</actions>
 +			</action>
@@ -71,6 +102,7 @@
 +					<action function="set">tw_ff_pick_name=</action>
 +					<action function="set">tw_ff_scan_started=0</action>
 +					<action function="set">tw_ff_scanned=0</action>
++					<action function="set">tw_gsi_probe_done=0</action>
 +					<action function="page">main</action>
 +				</actions>
 +			</action>
@@ -82,6 +114,7 @@
 +					<action function="set">tw_ff_pick_name=</action>
 +					<action function="set">tw_ff_scan_started=0</action>
 +					<action function="set">tw_ff_scanned=0</action>
++					<action function="set">tw_gsi_probe_done=0</action>
 +					<action function="page">advanced</action>
 +				</actions>
 +			</action>
@@ -145,6 +178,137 @@
 +					<action function="set">tw_ff_pick_name=</action>
 +					<action function="set">tw_ff_scan_started=0</action>
 +					<action function="set">tw_ff_scanned=0</action>
++					<action function="page">flash_folder_pick</action>
++				</actions>
++			</action>
++		</page>
++
++		<page name="flash_gsi_confirm">
++			<template name="page"/>
++
++			<text style="text_l">
++				<placement x="%col1_x_header%" y="%row3_header_y%"/>
++				<text>One-Tap GSI Flash</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%col1_x_header%" y="%row4_header_y%"/>
++				<text>%tw_ff_pick_full%</text>
++			</text>
++
++			<console>
++				<placement x="%indent%" y="%row2_y%" w="%content_width%" h="512"/>
++			</console>
++
++			<button style="main_button_half_height_full_width">
++				<conditions>
++					<condition var1="tw_gsi_slot" op="!=" var2="B"/>
++				</conditions>
++				<placement x="%indent%" y="%row11_y%"/>
++				<text>Target Slot: A (reuses vendor_a)  [Tap for Slot B]</text>
++				<actions>
++					<action function="set">tw_gsi_slot=B</action>
++					<action function="set">tw_gsi_plan_started=0</action>
++					<action function="set">tw_gsi_planned=0</action>
++				</actions>
++			</button>
++
++			<button style="main_button_half_height_full_width">
++				<conditions>
++					<condition var1="tw_gsi_slot" var2="B"/>
++				</conditions>
++				<placement x="%indent%" y="%row11_y%"/>
++				<text>Target Slot: B (reuses vendor_b)  [Tap for Slot A]</text>
++				<actions>
++					<action function="set">tw_gsi_slot=A</action>
++					<action function="set">tw_gsi_plan_started=0</action>
++					<action function="set">tw_gsi_planned=0</action>
++				</actions>
++			</button>
++
++			<checkbox>
++				<placement x="%indent%" y="%row13a_y%"/>
++				<text>Disable AVB (vbmeta flags=3)</text>
++				<data variable="tw_gsi_disable_vbmeta"/>
++			</checkbox>
++
++			<checkbox>
++				<placement x="%indent%" y="%row15a_y%"/>
++				<text>Format Data (F2FS) + Erase Metadata</text>
++				<data variable="tw_gsi_wipe_data"/>
++			</checkbox>
++
++			<text style="text_m_accent">
++				<placement x="%indent%" y="%row17a_y%"/>
++				<text>Flashes GSI first; wipes Data &amp; Metadata strictly last</text>
++			</text>
++
++			<checkbox>
++				<placement x="%indent%" y="%row19a_y%"/>
++				<text>Auto-reboot to System after flash</text>
++				<data variable="tw_gsi_reboot"/>
++			</checkbox>
++
++			<action>
++				<condition var1="tw_gsi_plan_started" var2="0"/>
++				<actions>
++					<action function="set">tw_gsi_plan_started=1</action>
++					<action function="cmd">/system/bin/gsi_flash.sh plan "%tw_ff_pick_full%" "%tw_gsi_slot%"</action>
++					<action function="set">tw_gsi_planned=1</action>
++				</actions>
++			</action>
++
++			<text style="text_m_fail">
++				<conditions>
++					<condition var1="tw_gsi_planned" var2="1"/>
++					<condition var1="tw_operation_status" op="!=" var2="0"/>
++				</conditions>
++				<placement x="%indent%" y="%row21a_y%"/>
++				<text>Preflight failed - check log above (flash blocked)</text>
++			</text>
++
++			<slider>
++				<conditions>
++					<condition var1="tw_gsi_planned" var2="1"/>
++					<condition var1="tw_operation_status" var2="0"/>
++				</conditions>
++				<text>Swipe to Flash GSI to Slot %tw_gsi_slot%</text>
++				<actions>
++					<action function="set">tw_back=flash_folder_pick</action>
++					<action function="set">tw_action=cmd</action>
++					<action function="set">tw_action_param=/system/bin/gsi_flash.sh flash "%tw_ff_pick_full%" "%tw_gsi_slot%" "%tw_gsi_disable_vbmeta%" "%tw_gsi_wipe_data%" "%tw_gsi_reboot%"</action>
++					<action function="set">tw_has_action2=0</action>
++					<action function="set">tw_action_text1=Flashing GSI to Slot %tw_gsi_slot%...</action>
++					<action function="set">tw_action_text2=Resizing super (no fastbootd), flashing &amp; configuring</action>
++					<action function="set">tw_complete_text1=GSI Flash Complete</action>
++					<action function="page">action_page</action>
++				</actions>
++			</slider>
++
++			<action>
++				<touch key="home"/>
++				<actions>
++					<action function="set">tw_ff_pick_full=</action>
++					<action function="set">tw_ff_pick_name=</action>
++					<action function="set">tw_ff_scan_started=0</action>
++					<action function="set">tw_ff_scanned=0</action>
++					<action function="set">tw_gsi_probe_done=0</action>
++					<action function="set">tw_gsi_plan_started=0</action>
++					<action function="set">tw_gsi_planned=0</action>
++					<action function="page">main</action>
++				</actions>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<actions>
++					<action function="set">tw_ff_pick_full=</action>
++					<action function="set">tw_ff_pick_name=</action>
++					<action function="set">tw_ff_scan_started=0</action>
++					<action function="set">tw_ff_scanned=0</action>
++					<action function="set">tw_gsi_probe_done=0</action>
++					<action function="set">tw_gsi_plan_started=0</action>
++					<action function="set">tw_gsi_planned=0</action>
 +					<action function="page">flash_folder_pick</action>
 +				</actions>
 +			</action>

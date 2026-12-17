@@ -546,7 +546,7 @@ def layer2(img):
                 check(2, f"diagnostic tool {p} is aarch64 with ramdisk deps",
                       e.get("machine") == MACHINE_AARCH64 and not missing,
                       f"machine={e.get('machine')} missing={missing}")
-    for p in ("system/bin/partdoc", "system/bin/lpmeta"):
+    for p in ("system/bin/partdoc", "system/bin/lpmeta", "system/bin/gsi_flash.sh"):
         ent = by.get(p)
         check(2, f"script {p} present",
               ent is not None and ent[0].startswith(b"#!"),
@@ -573,9 +573,22 @@ def layer2(img):
             ) and any(
                 a.text == "tw_back=flash_folder_pick" for a in pick.findall(".//action[@function='set']")
             )
-            check(2, "flash_folder_pick includes .7z filter & wires select_storage",
-                  ".7z" in flt and path_var == "tw_zip_location" and data_var == "tw_ff_pick_full" and has_sel,
+            check(2, "flash_folder_pick includes .7z/.xz/.gz filter & wires select_storage",
+                  ".7z" in flt and ".xz" in flt and ".gz" in flt and path_var == "tw_zip_location" and data_var == "tw_ff_pick_full" and has_sel,
                   f"extn={flt!r} path={path_var!r} data={data_var!r} sel={has_sel}")
+            gsi_pg = next((el for el in root_el.findall(".//page")
+                           if el.get("name") == "flash_gsi_confirm"), None)
+            gsi_vars = [el.text for el in gsi_pg.findall(".//data") if el.get("variable")] if gsi_pg is not None else []
+            gsi_chks = [c.get("variable") for c in gsi_pg.findall(".//checkbox/data")] if gsi_pg is not None else []
+            gsi_cmds = [a.text or "" for a in gsi_pg.findall(".//action")] if gsi_pg is not None else []
+            check(2, "flash_gsi_confirm page wires slot/vbmeta/wipe/reboot & slider",
+                  gsi_pg is not None
+                  and "tw_gsi_disable_vbmeta" in gsi_chks
+                  and "tw_gsi_wipe_data" in gsi_chks
+                  and "tw_gsi_reboot" in gsi_chks
+                  and gsi_pg.find("slider") is not None
+                  and any("gsi_flash.sh flash" in c for c in gsi_cmds),
+                  f"chks={gsi_chks}")
 
 
 # ---------------------------------------------------------------- layer 3
