@@ -240,7 +240,8 @@ jobs:
           [ "$JOBS" -gt 3 ] && JOBS=3
           echo "Building with -j${JOBS} (nproc=${NPROC}), GOGC=${GOGC}, GOMEMLIMIT=${GOMEMLIMIT:-unset}"
           free -h
-          SHOW_COMMANDS=false nice -n 5 mka bootimage -j"${JOBS}"
+          renice -n 10 $$ >/dev/null 2>&1 || true
+          SHOW_COMMANDS=false mka -j"${JOBS}" bootimage
           df -h /twrp-build
 
       - name: Package & verify compiled boot.img
