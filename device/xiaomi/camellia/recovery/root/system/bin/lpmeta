@@ -228,10 +228,14 @@ collect_used() {
     # Save the caller's metadata state so this scan never corrupts it:
     # collect_used overwrites $TMP/meta (and the globals read from it) with
     # each slot it walks, which used to leak slot 1's group names into slot 0.
-    cp -f "$META" "$TMP/meta.saved" 2>/dev/null || true
-    printf '%s\n' "$HSZ" "$TSZ" "$P_OFF" "$P_NUM" "$P_ES" "$E_OFF" "$E_NUM" "$E_ES" \
-        "$G_OFF" "$G_NUM" "$G_ES" "$B_OFF" "$B_NUM" "$B_ES" "$SLOT_LOADED" \
-        > "$TMP/globals.saved" 2>/dev/null || true
+    rm -f "$TMP/meta.saved" "$TMP/globals.saved" 2>/dev/null || true
+    if [ -n "${HSZ:-}" ]; then
+        cp -f "$META" "$TMP/meta.saved" 2>/dev/null || true
+        printf '%s\n' "${HSZ:-}" "${TSZ:-}" "${P_OFF:-}" "${P_NUM:-}" "${P_ES:-}" \
+            "${E_OFF:-}" "${E_NUM:-}" "${E_ES:-}" "${G_OFF:-}" "${G_NUM:-}" "${G_ES:-}" \
+            "${B_OFF:-}" "${B_NUM:-}" "${B_ES:-}" "${SLOT_LOADED:-}" \
+            > "$TMP/globals.saved" 2>/dev/null || true
+    fi
     : > "$TMP/used"
     for ((slot = 0; slot < SLOTS; slot++)); do
         load_slot "$slot" || continue

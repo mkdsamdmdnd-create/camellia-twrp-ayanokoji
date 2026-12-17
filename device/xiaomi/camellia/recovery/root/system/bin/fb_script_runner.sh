@@ -749,8 +749,19 @@ fb_umount_part() {
     fi
 }
 
+fb_teardown_userdata_dm() {
+    [ -n "$FB_ROOT" ] && return 0
+    if [ -x /system/bin/partdmctl ]; then
+        /system/bin/partdmctl remove userdata >/dev/null 2>&1 || true
+    fi
+    if [ -x /system/bin/dmremove ]; then
+        /system/bin/dmremove userdata >/dev/null 2>&1 || true
+    fi
+}
+
 fb_umount_data() {
     fb_umount_part "userdata" "${1:-}"
+    fb_teardown_userdata_dm
 }
 
 fb_verify_super_slots() {
@@ -960,6 +971,7 @@ fb_post_flash_userdata_cleanup() {
 
     local ud_dev="" md_dev=""
     if ud_dev=$(fb_resolve_dev "userdata" "$AUTO_WIPE_SLOT"); then
+        fb_teardown_userdata_dm
         fb_raw_wipe_block "$ud_dev" || { err "discard/zero userdata failed"; HAD_ERROR=1; return 1; }
         fb_format_userdata_android "$ud_dev" || { err "format userdata failed"; HAD_ERROR=1; return 1; }
     else
