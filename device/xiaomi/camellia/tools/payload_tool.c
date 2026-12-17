@@ -31,8 +31,13 @@
 #include <stdint.h>
 #include <stddef.h>
 #ifdef __ANDROID_BUILD__
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -47,17 +52,20 @@
 #define SYS_write      64
 #define SYS_pread64    67
 #define SYS_pwrite64   68
+#define SYS_fdatasync  83
 #define SYS_exit       93
 #define SYS_exit_group 94
 #define SYS_munmap     215
 #define SYS_clone      220
 #define SYS_mmap       222
+#define SYS_fadvise64  223
 #define SYS_wait4      260
 
 #define SIGCHLD 17
 #define DEFAULT_JOBS 4
 #define MAX_JOBS 8
 
+#ifndef __ANDROID_BUILD__
 #define AT_FDCWD   (-100)
 #define O_RDONLY   0
 #define O_RDWR     2
@@ -70,6 +78,7 @@
 #define PROT_WRITE    2
 #define MAP_PRIVATE   2
 #define MAP_ANONYMOUS 0x20
+#endif
 
 #ifndef __ANDROID_BUILD__
 static inline int64_t sc6(int64_t n, int64_t a0, int64_t a1, int64_t a2,
@@ -96,22 +105,74 @@ static inline int64_t sc6(int64_t n, int64_t a0, int64_t a1, int64_t a2,
 #endif
 
 static inline int sys_open(const char *p, int fl, int mode) {
+#ifdef __ANDROID_BUILD__
+    int r = open(p, fl, mode);
+    return r < 0 ? -errno : r;
+#else
     return (int)sc6(SYS_openat, AT_FDCWD, (int64_t)p, fl, mode, 0, 0);
+#endif
 }
 static inline int sys_close(int fd) {
+#ifdef __ANDROID_BUILD__
+    int r = close(fd);
+    return r < 0 ? -errno : r;
+#else
     return (int)sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+#endif
 }
 static inline int64_t sys_lseek(int fd, int64_t off, int wh) {
+#ifdef __ANDROID_BUILD__
+    off_t r = lseek(fd, (off_t)off, wh);
+    return r < 0 ? (int64_t)(-errno) : (int64_t)r;
+#else
     return sc6(SYS_lseek, fd, off, wh, 0, 0, 0);
+#endif
 }
 static inline int64_t sys_read(int fd, void *buf, size_t n) {
+#ifdef __ANDROID_BUILD__
+    ssize_t r = read(fd, buf, n);
+    return r < 0 ? (int64_t)(-errno) : (int64_t)r;
+#else
     return sc6(SYS_read, fd, (int64_t)buf, (int64_t)n, 0, 0, 0);
+#endif
 }
 static inline int64_t sys_write(int fd, const void *buf, size_t n) {
+#ifdef __ANDROID_BUILD__
+    ssize_t r = write(fd, buf, n);
+    return r < 0 ? (int64_t)(-errno) : (int64_t)r;
+#else
     return sc6(SYS_write, fd, (int64_t)buf, (int64_t)n, 0, 0, 0);
+#endif
 }
 static inline int sys_ftruncate(int fd, int64_t sz) {
+#ifdef __ANDROID_BUILD__
+    int r = ftruncate(fd, (off_t)sz);
+    return r < 0 ? -errno : r;
+#else
     return (int)sc6(SYS_ftruncate, fd, sz, 0, 0, 0, 0);
+#endif
+}
+static inline int sys_fdatasync(int fd) {
+#ifdef __ANDROID_BUILD__
+    int r;
+    do { r = fdatasync(fd); } while (r < 0 && errno == EINTR);
+    return r < 0 ? -errno : r;
+#else
+    int64_t r;
+    do { r = sc6(SYS_fdatasync, fd, 0, 0, 0, 0, 0); } while (r == -4);
+    return (int)r;
+#endif
+}
+static inline void sys_fadvise_dontneed(int fd, uint64_t off, uint64_t len) {
+#ifdef __ANDROID_BUILD__
+#ifdef POSIX_FADV_DONTNEED
+    (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+#else
+    (void)fd; (void)off; (void)len;
+#endif
+#else
+    (void)sc6(SYS_fadvise64, fd, (int64_t)off, (int64_t)len, 4, 0, 0);
+#endif
 }
 static inline int64_t sys_pread(int fd, void *buf, size_t n, uint64_t off) {
 #ifdef __ANDROID_BUILD__
@@ -157,13 +218,22 @@ __attribute__((noreturn)) static inline void sys_exit_group(int code) {
 #endif
 }
 static inline void *sys_mmap(size_t len) {
+#ifdef __ANDROID_BUILD__
+    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+#else
     int64_t r = sc6(SYS_mmap, 0, (int64_t)len, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (r < 0 && r >= -4095) return NULL;
     return (void *)r;
+#endif
 }
 static inline void sys_munmap(void *p, size_t len) {
+#ifdef __ANDROID_BUILD__
+    if (p && len) munmap(p, len);
+#else
     if (p && len) sc6(SYS_munmap, (int64_t)p, (int64_t)len, 0, 0, 0, 0);
+#endif
 }
 __attribute__((noreturn)) static inline void sys_exit(int code) {
 #ifdef __ANDROID_BUILD__
@@ -1835,10 +1905,18 @@ static int run_ops(int pfd, uint64_t dstart, uint64_t bsize, uint64_t part_sz,
         if (njobs > 1 && (int)(i % (uint32_t)njobs) != worker) continue;
         if (run_op(pfd, dstart, bsize, part_sz, out_fd, ops[i].op, ops[i].len) < 0) return -1;
         done++;
+        if (done % 16 == 0) {
+            sys_fdatasync(out_fd);
+            sys_fadvise_dontneed(out_fd, 0, 0);
+            sys_fadvise_dontneed(pfd, 0, 0);
+        }
         if (nops > 32 && (done % 32 == 0 || (njobs == 1 && done == nops))) {
             print_progress(worker, njobs, done, nops);
         }
     }
+    sys_fdatasync(out_fd);
+    sys_fadvise_dontneed(out_fd, 0, 0);
+    sys_fadvise_dontneed(pfd, 0, 0);
     return 0;
 }
 
@@ -2000,8 +2078,11 @@ static int cmd_extract(const char *ppath, const char *target, const char *opath,
         }
     }
 
+    sys_fdatasync(out_fd);
+    sys_fadvise_dontneed(out_fd, 0, 0);
     sys_close(out_fd);
     sys_munmap(man, (msz + 4095U) & ~4095U);
+    sys_fadvise_dontneed(pfd, 0, 0);
     sys_close(pfd);
     return rc;
 }
@@ -2119,7 +2200,7 @@ static uint64_t uptime_ms(void) {
 static int active_slot(void) {
     int fd = sys_open("/proc/cmdline", O_RDONLY, 0);
     if (fd < 0) return 0;
-    char b[2048];
+    char b[8192];
     int64_t n = xread_fd(fd, b, sizeof(b) - 1);
     sys_close(fd);
     if (n <= 0) return 0;
@@ -2139,7 +2220,7 @@ static int active_slot(void) {
 static int is_mounted_dev(const char *dev) {
     int fd = sys_open("/proc/mounts", O_RDONLY, 0);
     if (fd < 0) return 0;
-    uint8_t buf[16384];
+    uint8_t buf[32768];
     int64_t n = xread_fd(fd, buf, sizeof(buf) - 1);
     sys_close(fd);
     if (n <= 0) return 0;

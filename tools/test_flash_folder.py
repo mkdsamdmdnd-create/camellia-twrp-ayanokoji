@@ -124,9 +124,10 @@ def main():
     tmp = tempfile.mkdtemp(prefix="flash_folder_test_")
     try:
         cc = os.environ.get("CC", "cc")
+        extra_cflags = os.environ.get("FF_CFLAGS", "").split()
         binpath = os.path.join(tmp, "flash_folder")
         subprocess.run([cc, "-DFF_HOST", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-pthread", "-o", binpath, SRC], check=True)
+                        "-pthread", *extra_cflags, "-o", binpath, SRC], check=True)
 
         root = os.path.join(tmp, "root")
         byname = os.path.join(root, "dev", "block", "by-name")
@@ -199,8 +200,8 @@ def main():
         workers = {int(x) for x in re.findall(r"worker=(\d+) job=super\.img", out)}
         check("large super.img is written by several workers",
               len(workers) >= 2, f"workers={sorted(workers)}")
-        check("flash reports per-image status", "super.img: " in out and "MiB/s" in out)
-        check("flash reports total elapsed time", "done: 4 images" in out)
+        check("flash reports per-image status", "super.img: " in out and "boot.img: " in out and "MiB/s" in out)
+        check("flash reports total elapsed time and speed", "done: 4 images" in out and "MiB/s)" in out.splitlines()[-1])
 
         # ---- pointing at one file resolves its parent folder ----
         viafile = os.path.join(tmp, "viafile")
@@ -277,6 +278,52 @@ def main():
               read(os.path.join(mapper, "system_a"))[:len(system)] == system)
         check("vendor.img lands in mapper/vendor_a",
               read(os.path.join(mapper, "vendor_a"))[:len(vendor)] == vendor)
+
+        # ---- non-4MiB partial/edge chunk size ----
+        edge_dir = os.path.join(tmp, "edge")
+        os.makedirs(edge_dir)
+        edge_sz = 5 * 1024 * 1024 + 12345
+        edge_data = os.urandom(edge_sz)
+        edge_tgt = os.path.join(byname, "edge_a")
+        make_file(edge_tgt, edge_sz + 8192, b"\xCC")
+        with open(os.path.join(edge_dir, "edge.img"), "wb") as f:
+            f.write(edge_data)
+        rc, out = run([binpath, "flash", "--root", root, "--slot", "_a", edge_dir])
+        check("edge partial chunk flash exits 0", rc == 0, f"rc={rc}")
+        check("edge partial chunk written byte-for-byte",
+              read(edge_tgt)[:edge_sz] == edge_data and read(edge_tgt)[edge_sz:] == b"\xCC" * 8192)
+
+        # ---- corrupted sparse images must fail safely before writing ----
+        for bad_kind, bad_blob in (
+            ("bad_major_ver", struct.pack("<IHHHHIIII", 0xED26FF3A, 2, 0, 28, 12, BLK, 1, 1, 0)),
+            ("zero_total_sz_loop", struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, BLK, 1, 1, 0) + struct.pack("<HHII", 0xCAC3, 0, 1, 0)),
+            ("trunc_raw_chunk", struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, BLK, 2, 1, 0) + struct.pack("<HHII", 0xCAC1, 0, 2, 12 + BLK)),
+        ):
+            bdir = os.path.join(tmp, f"bad_{bad_kind}")
+            os.makedirs(bdir)
+            with open(os.path.join(bdir, "super.img"), "wb") as f:
+                f.write(bad_blob)
+            sup_before = read(os.path.join(byname, "super"))[:4096]
+            rc, out = run([binpath, "flash", "--root", root, "--slot", "_a", bdir])
+            check(f"corrupt sparse ({bad_kind}) refused", rc != 0 and "bad sparse image" in out, f"rc={rc}")
+            check(f"corrupt sparse ({bad_kind}) writes nothing", read(os.path.join(byname, "super"))[:4096] == sup_before)
+
+        # ---- read-only target device rejection ----
+        ro_dir = os.path.join(tmp, "ro_test")
+        os.makedirs(ro_dir)
+        ro_tgt = os.path.join(byname, "rotest_a")
+        make_file(ro_tgt, 65536, b"\x77")
+        os.chmod(ro_tgt, 0o444)
+        with open(os.path.join(ro_dir, "rotest.img"), "wb") as f:
+            f.write(os.urandom(32768))
+        try:
+            rc, out = run([binpath, "scan", "--root", root, "--slot", "_a", ro_dir])
+            check("read-only target skipped in scan", "target is read-only" in out, out.strip())
+            rc, out = run([binpath, "flash", "--root", root, "--slot", "_a", ro_dir])
+            check("read-only target refused in flash", rc != 0, f"rc={rc}")
+            check("read-only target untouched", read(ro_tgt) == b"\x77" * 65536)
+        finally:
+            os.chmod(ro_tgt, 0o644)
 
         print("\n== Summary ==")
         if FAILS:

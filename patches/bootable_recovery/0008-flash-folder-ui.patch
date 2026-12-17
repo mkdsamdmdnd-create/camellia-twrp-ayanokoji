@@ -16,7 +16,7 @@
  				<listitem name="Partition Doctor &amp; Smart Mount">
  					<action function="page">partdoc_menu</action>
  				</listitem>
-@@ -6630,5 +6639,114 @@
+@@ -6630,5 +6639,134 @@
  				</actions>
  			</action>
  		</page>
@@ -66,12 +66,24 @@
 +
 +			<action>
 +				<touch key="home"/>
-+				<action function="page">main</action>
++				<actions>
++					<action function="set">tw_ff_pick_full=</action>
++					<action function="set">tw_ff_pick_name=</action>
++					<action function="set">tw_ff_scan_started=0</action>
++					<action function="set">tw_ff_scanned=0</action>
++					<action function="page">main</action>
++				</actions>
 +			</action>
 +
 +			<action>
 +				<touch key="back"/>
-+				<action function="page">advanced</action>
++				<actions>
++					<action function="set">tw_ff_pick_full=</action>
++					<action function="set">tw_ff_pick_name=</action>
++					<action function="set">tw_ff_scan_started=0</action>
++					<action function="set">tw_ff_scanned=0</action>
++					<action function="page">advanced</action>
++				</actions>
 +			</action>
 +		</page>
 +
@@ -117,12 +129,20 @@
 +
 +			<action>
 +				<touch key="home"/>
-+				<action function="page">main</action>
++				<actions>
++					<action function="set">tw_ff_pick_full=</action>
++					<action function="set">tw_ff_pick_name=</action>
++					<action function="set">tw_ff_scan_started=0</action>
++					<action function="set">tw_ff_scanned=0</action>
++					<action function="page">main</action>
++				</actions>
 +			</action>
 +
 +			<action>
 +				<touch key="back"/>
 +				<actions>
++					<action function="set">tw_ff_pick_full=</action>
++					<action function="set">tw_ff_pick_name=</action>
 +					<action function="set">tw_ff_scan_started=0</action>
 +					<action function="set">tw_ff_scanned=0</action>
 +					<action function="page">flash_folder_pick</action>

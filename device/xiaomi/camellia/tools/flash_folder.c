@@ -24,10 +24,14 @@
 #endif
 
 #ifdef FF_POSIX
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -81,6 +85,7 @@ typedef int64_t i64;
 #define SYS_pwrite64 68
 #define SYS_fstat 80
 #define SYS_fsync 82
+#define SYS_fdatasync 83
 #define SYS_exit 93
 #define SYS_statfs 43
 #define SYS_futex 98
@@ -91,6 +96,7 @@ typedef int64_t i64;
 #define SYS_clone 220
 #define SYS_execve 221
 #define SYS_mmap 222
+#define SYS_fadvise64 223
 #define SYS_wait4 260
 
 #define AT_FDCWD (-100)
@@ -264,6 +270,17 @@ static int ff_is_protected_part(const char *name) {
     };
     for (int i = 0; blocked[i]; i++)
         if (ff_strcmp_ci(base, blocked[i]) == 0) return 1;
+    if (ff_strlen(base) >= 10 &&
+        (base[0] == 'p' || base[0] == 'P') &&
+        (base[1] == 'r' || base[1] == 'R') &&
+        (base[2] == 'e' || base[2] == 'E') &&
+        (base[3] == 'l' || base[3] == 'L') &&
+        (base[4] == 'o' || base[4] == 'O') &&
+        (base[5] == 'a' || base[5] == 'A') &&
+        (base[6] == 'd' || base[6] == 'D') &&
+        (base[7] == 'e' || base[7] == 'E') &&
+        (base[8] == 'r' || base[8] == 'R') &&
+        base[9] == '_') return 1;
     return 0;
 }
 
@@ -381,7 +398,21 @@ static int ff_open_rw(const char *p) { return open(p, O_RDWR); }
 static int ff_close(int fd) { return close(fd); }
 static i64 ff_pread(int fd, void *b, size_t n, u64 off) { return (i64)pread(fd, b, n, (off_t)off); }
 static i64 ff_pwrite(int fd, const void *b, size_t n, u64 off) { return (i64)pwrite(fd, b, n, (off_t)off); }
-static int ff_fsync(int fd) { return fsync(fd); }
+static int ff_fsync(int fd) {
+    while (fsync(fd) != 0) { if (errno == EINTR) continue; return -1; }
+    return 0;
+}
+static int ff_fdatasync(int fd) {
+    while (fdatasync(fd) != 0) { if (errno == EINTR) continue; return -1; }
+    return 0;
+}
+static void ff_drop_cache(int fd, u64 off, u64 len) {
+#ifdef POSIX_FADV_DONTNEED
+    (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+#else
+    (void)fd; (void)off; (void)len;
+#endif
+}
 static i64 ff_lseek(int fd, i64 off, int wh) { return (i64)lseek(fd, (off_t)off, wh); }
 
 static u64 ff_size(int fd) {
@@ -434,11 +465,13 @@ static int ff_list_dir(const char *dir, char names[][FF_NAME_MAX], int max) {
     return n;
 }
 
-static u64 ff_now_ms(void) {
+static u64 ff_now_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (u64)ts.tv_sec * 1000ULL + (u64)(ts.tv_nsec / 1000000L);
+    return (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec;
 }
+
+static u64 ff_now_ms(void) { return ff_now_ns() / 1000000ULL; }
 
 static int ff_run_shell(const char *cmd) {
     int rc = system(cmd);
@@ -468,7 +501,25 @@ static i64 ff_pwrite(int fd, const void *b, size_t n, u64 off) {
     return sc6(SYS_pwrite64, fd, (i64)b, (i64)n, (i64)off, 0, 0);
 }
 
-static int ff_fsync(int fd) { return (int)sc6(SYS_fsync, fd, 0, 0, 0, 0, 0); }
+static int ff_fsync(int fd) {
+    for (;;) {
+        i64 r = sc6(SYS_fsync, fd, 0, 0, 0, 0, 0);
+        if (r == -4) continue;
+        return (int)r;
+    }
+}
+
+static int ff_fdatasync(int fd) {
+    for (;;) {
+        i64 r = sc6(SYS_fdatasync, fd, 0, 0, 0, 0, 0);
+        if (r == -4) continue;
+        return (int)r;
+    }
+}
+
+static void ff_drop_cache(int fd, u64 off, u64 len) {
+    (void)sc6(SYS_fadvise64, fd, (i64)off, (i64)len, 4 /* POSIX_FADV_DONTNEED */, 0, 0);
+}
 
 static i64 ff_lseek(int fd, i64 off, int wh) {
     return sc6(SYS_lseek, fd, off, wh, 0, 0, 0);
@@ -545,11 +596,13 @@ static int ff_list_dir(const char *dir, char names[][FF_NAME_MAX], int max) {
     return n;
 }
 
-static u64 ff_now_ms(void) {
+static u64 ff_now_ns(void) {
     i64 ts[2] = {0, 0};
     if (sc6(SYS_clock_gettime, CLOCK_MONOTONIC, (i64)ts, 0, 0, 0, 0) != 0) return 0;
-    return (u64)ts[0] * 1000ULL + (u64)(ts[1] / 1000000LL);
+    return (u64)ts[0] * 1000000000ULL + (u64)ts[1];
 }
+
+static u64 ff_now_ms(void) { return ff_now_ns() / 1000000ULL; }
 
 static int ff_run_shell(const char *cmd) {
     char *argv[] = { (char *)"/system/bin/sh", (char *)"-c", (char *)cmd, NULL };
@@ -586,6 +639,11 @@ static int ff_pread_full(int fd, void *buf, size_t n, u64 off) {
     u8 *p = (u8 *)buf;
     while (n) {
         i64 r = ff_pread(fd, p, n, off);
+#ifdef FF_POSIX
+        if (r < 0 && errno == EINTR) continue;
+#else
+        if (r == -4) continue;
+#endif
         if (r <= 0) return -1;
         p += r;
         off += (u64)r;
@@ -598,6 +656,11 @@ static int ff_pwrite_full(int fd, const void *buf, size_t n, u64 off) {
     const u8 *p = (const u8 *)buf;
     while (n) {
         i64 r = ff_pwrite(fd, p, n, off);
+#ifdef FF_POSIX
+        if (r < 0 && errno == EINTR) continue;
+#else
+        if (r == -4) continue;
+#endif
         if (r <= 0) return -1;
         p += r;
         off += (u64)r;
@@ -879,6 +942,8 @@ typedef struct {
     char dev[FF_PATH_MAX];
     u64 out_size;
     u64 done;
+    u64 first_chunk_ns;
+    u64 last_chunk_ns;
     u32 sparse_chunks;
     int sparse;
     int logical;
@@ -1003,23 +1068,29 @@ static int ff_dev_is_ro(const char *path) {
     if (fd < 0) return 0;
     int blk = ff_is_block(fd);
     ff_close(fd);
-    if (!blk) return 0;
-
-    char link[FF_PATH_MAX];
-    if (ff_readlink(path, link, sizeof(link)) <= 0) return 0;
-    const char *base = ff_basename(link);
-    char ro[FF_PATH_MAX];
-    ff_buf b;
-    ff_buf_init(&b, ro, sizeof(ro));
-    ff_buf_str(&b, g_root);
-    ff_buf_str(&b, "/sys/block/");
-    ff_buf_str(&b, base);
-    ff_buf_str(&b, "/ro");
-    char v[8];
-    int n = ff_read_file(ro, v, sizeof(v) - 1);
-    if (n <= 0) return 0;
-    v[n] = 0;
-    return v[0] == '1';
+    if (blk) {
+        char link[FF_PATH_MAX];
+        if (ff_readlink(path, link, sizeof(link)) > 0) {
+            const char *base = ff_basename(link);
+            char ro[FF_PATH_MAX];
+            ff_buf b;
+            ff_buf_init(&b, ro, sizeof(ro));
+            ff_buf_str(&b, g_root);
+            ff_buf_str(&b, "/sys/block/");
+            ff_buf_str(&b, base);
+            ff_buf_str(&b, "/ro");
+            char v[8];
+            int n = ff_read_file(ro, v, sizeof(v) - 1);
+            if (n > 0) {
+                v[n] = 0;
+                if (v[0] == '1') return 1;
+            }
+        }
+    }
+    int wfd = ff_open_rw(path);
+    if (wfd < 0) return 1;
+    ff_close(wfd);
+    return 0;
 }
 
 /* ---------------- sparse images ---------------- */
@@ -1034,11 +1105,45 @@ static int ff_sparse_size(int fd, u64 *out_size, u32 *chunks) {
     u8 h[28];
     if (ff_pread_full(fd, h, 28, 0) < 0) return -1;
     if (le32(h) != FF_SPARSE_MAGIC) return -1;
+    u16 major = le16(h + 4);
+    u16 fhdr_sz = le16(h + 8);
+    u16 chdr_sz = le16(h + 10);
     u32 blk = le32(h + 12);
     u32 total_blks = le32(h + 16);
-    if (blk == 0) return -1;
-    *out_size = (u64)total_blks * (u64)blk;
-    if (chunks) *chunks = le32(h + 20);
+    u32 total_chunks = le32(h + 20);
+    if (major != 1 || fhdr_sz != 28 || chdr_sz != 12) return -1;
+    if (blk < 4 || (blk & 3U) != 0) return -1;
+    if (total_blks > (~0ULL) / (u64)blk) return -1;
+    u64 out = (u64)total_blks * (u64)blk;
+    u64 ssize = ff_size(fd);
+    u64 off = fhdr_sz;
+    u64 dst = 0;
+    for (u32 i = 0; i < total_chunks; i++) {
+        if (off > ssize || ssize - off < chdr_sz) return -1;
+        u8 ch[12];
+        if (ff_pread_full(fd, ch, 12, off) < 0) return -1;
+        u16 type = le16(ch);
+        u32 chunk_sz = le32(ch + 4);
+        u32 total_sz = le32(ch + 8);
+        if (total_sz < chdr_sz || total_sz > ssize - off) return -1;
+        if (chunk_sz > (~0ULL) / (u64)blk) return -1;
+        u64 len = (u64)chunk_sz * (u64)blk;
+        if (len > out - dst) return -1;
+        if (type == FF_CHUNK_RAW) {
+            if ((u64)(total_sz - chdr_sz) < len) return -1;
+        } else if (type == FF_CHUNK_FILL || type == FF_CHUNK_CRC32) {
+            if (total_sz != chdr_sz + 4U) return -1;
+        } else if (type == FF_CHUNK_DONT_CARE) {
+            if (total_sz != chdr_sz) return -1;
+        } else {
+            return -1;
+        }
+        dst += len;
+        off += total_sz;
+    }
+    if (dst != out) return -1;
+    *out_size = out;
+    if (chunks) *chunks = total_chunks;
     return 0;
 }
 
@@ -1309,13 +1414,41 @@ static void ff_fill_pattern(u8 *buf, u32 pattern, u32 len) {
         memset(buf, 0, len);
         return;
     }
+    u8 b0 = (u8)(pattern & 0xffU);
+    u8 b1 = (u8)((pattern >> 8) & 0xffU);
+    u8 b2 = (u8)((pattern >> 16) & 0xffU);
+    u8 b3 = (u8)((pattern >> 24) & 0xffU);
     u32 i = 0;
     while (i + 4 <= len) {
-        buf[i + 0] = (u8)(pattern & 0xffU);
-        buf[i + 1] = (u8)((pattern >> 8) & 0xffU);
-        buf[i + 2] = (u8)((pattern >> 16) & 0xffU);
-        buf[i + 3] = (u8)((pattern >> 24) & 0xffU);
+        buf[i + 0] = b0;
+        buf[i + 1] = b1;
+        buf[i + 2] = b2;
+        buf[i + 3] = b3;
         i += 4;
+    }
+    while (i < len) {
+        buf[i] = (u8)((pattern >> ((i & 3U) * 8U)) & 0xffU);
+        i++;
+    }
+}
+
+static void ff_record_first_ns(u64 *slot, u64 ts) {
+    if (ts == 0) return;
+    u64 cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (cur == 0 || ts < cur) {
+        if (__atomic_compare_exchange_n(slot, &cur, ts, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+}
+
+static void ff_record_last_ns(u64 *slot, u64 ts) {
+    if (ts == 0) return;
+    u64 cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (ts > cur) {
+        if (__atomic_compare_exchange_n(slot, &cur, ts, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
     }
 }
 
@@ -1326,6 +1459,7 @@ static void ff_worker(void *arg) {
         __atomic_store_n(&g_error, 1, __ATOMIC_RELAXED);
         return;
     }
+    u64 dirty_since_sync = 0;
     for (;;) {
         if (__atomic_load_n(&g_error, __ATOMIC_RELAXED)) break;
 
@@ -1337,20 +1471,34 @@ static void ff_worker(void *arg) {
         chunk_t c = g_chunks[g_qnext++];
         ff_mutex_unlock(&g_qmutex);
 
+        job_t *j = &g_jobs[c.job];
+        u64 t_start = ff_now_ns();
+        ff_record_first_ns(&j->first_chunk_ns, t_start);
+
         int ok;
         if (c.fill) {
             ff_fill_pattern(buf, c.pattern, c.len);
-            ok = ff_pwrite_full(g_jobs[c.job].dst_fd, buf, c.len, c.dst_off) == 0;
+            ok = ff_pwrite_full(j->dst_fd, buf, c.len, c.dst_off) == 0;
         } else {
-            ok = ff_pread_full(g_jobs[c.job].src_fd, buf, c.len, c.src_off) == 0 &&
-                 ff_pwrite_full(g_jobs[c.job].dst_fd, buf, c.len, c.dst_off) == 0;
+            ok = ff_pread_full(j->src_fd, buf, c.len, c.src_off) == 0 &&
+                 ff_pwrite_full(j->dst_fd, buf, c.len, c.dst_off) == 0;
+            ff_drop_cache(j->src_fd, c.src_off, c.len);
         }
+        u64 t_end = ff_now_ns();
+        ff_record_last_ns(&j->last_chunk_ns, t_end);
         if (!ok) {
             __atomic_store_n(&g_error, 1, __ATOMIC_RELAXED);
             break;
         }
 
-        __atomic_add_fetch(&g_jobs[c.job].done, c.len, __ATOMIC_RELAXED);
+        dirty_since_sync += c.len;
+        if (dirty_since_sync >= (64ULL << 20)) {
+            ff_fdatasync(j->dst_fd);
+            ff_drop_cache(j->dst_fd, 0, 0);
+            dirty_since_sync = 0;
+        }
+
+        __atomic_add_fetch(&j->done, c.len, __ATOMIC_RELAXED);
         u64 done = __atomic_add_fetch(&g_total_done, c.len, __ATOMIC_RELAXED);
 
         if (g_verbose) {
@@ -1457,6 +1605,27 @@ static int ff_patch_vbmeta(const char *dev) {
 
 /* ---------------- flash ---------------- */
 
+static void ff_cleanup_run(void) {
+    for (int i = 0; i < g_njobs; i++) {
+        job_t *j = &g_jobs[i];
+        if (j->dst_fd >= 0) {
+            ff_fdatasync(j->dst_fd);
+            ff_drop_cache(j->dst_fd, 0, 0);
+            ff_close(j->dst_fd);
+            j->dst_fd = -1;
+        }
+        if (j->src_fd >= 0) {
+            ff_drop_cache(j->src_fd, 0, 0);
+            ff_close(j->src_fd);
+            j->src_fd = -1;
+        }
+    }
+    if (g_chunks) {
+        ff_free(g_chunks, (size_t)g_max_chunks * sizeof(chunk_t));
+        g_chunks = NULL;
+    }
+}
+
 static int ff_run_jobs(void) {
     if (g_njobs == 0) return 1;
     if (g_conflict && !g_allow_overlap) {
@@ -1474,6 +1643,7 @@ static int ff_run_jobs(void) {
             ff_eprint("flash_folder: cannot open ");
             ff_eprint(j->file);
             ff_eprint("\n");
+            ff_cleanup_run();
             return 1;
         }
         if (j->needs_grow) {
@@ -1486,6 +1656,7 @@ static int ff_run_jobs(void) {
                 ff_eprint("flash_folder: cannot grow ");
                 ff_eprint(j->part);
                 ff_eprint("\n");
+                ff_cleanup_run();
                 return 1;
             }
         }
@@ -1494,6 +1665,7 @@ static int ff_run_jobs(void) {
             ff_eprint("flash_folder: cannot open target ");
             ff_eprint(j->dev);
             ff_eprint("\n");
+            ff_cleanup_run();
             return 1;
         }
         u64 tsize = ff_size(j->dst_fd);
@@ -1501,6 +1673,7 @@ static int ff_run_jobs(void) {
             ff_eprint("flash_folder: target too small: ");
             ff_eprint(j->dev);
             ff_eprint("\n");
+            ff_cleanup_run();
             return 1;
         }
     }
@@ -1514,6 +1687,7 @@ static int ff_run_jobs(void) {
     g_chunks = (chunk_t *)ff_alloc((size_t)g_max_chunks * sizeof(chunk_t));
     if (!g_chunks) {
         ff_eprint("flash_folder: out of memory for the chunk queue\n");
+        ff_cleanup_run();
         return 1;
     }
     g_nchunks = 0;
@@ -1525,11 +1699,13 @@ static int ff_run_jobs(void) {
                 ff_eprint("flash_folder: bad sparse image: ");
                 ff_eprint(j->name);
                 ff_eprint("\n");
+                ff_cleanup_run();
                 return 1;
             }
         } else {
             if (ff_add_chunks((u32)i, 0, 0, j->out_size, 0, 0) < 0) {
                 ff_eprint("flash_folder: chunk queue overflow\n");
+                ff_cleanup_run();
                 return 1;
             }
         }
@@ -1572,11 +1748,13 @@ static int ff_run_jobs(void) {
     for (int i = 0; i < g_njobs; i++) {
         job_t *j = &g_jobs[i];
         if (j->dst_fd >= 0) {
-            ff_fsync(j->dst_fd);
+            ff_fdatasync(j->dst_fd);
+            ff_drop_cache(j->dst_fd, 0, 0);
             ff_close(j->dst_fd);
             j->dst_fd = -1;
         }
         if (j->src_fd >= 0) {
+            ff_drop_cache(j->src_fd, 0, 0);
             ff_close(j->src_fd);
             j->src_fd = -1;
         }
@@ -1602,14 +1780,19 @@ static int ff_run_jobs(void) {
     u64 elapsed = ff_now_ms() - t0;
     for (int i = 0; i < g_njobs; i++) {
         job_t *j = &g_jobs[i];
+        u64 jms = 0;
+        if (j->last_chunk_ns > j->first_chunk_ns) {
+            jms = (j->last_chunk_ns - j->first_chunk_ns) / 1000000ULL;
+        }
+        if (j->done > 0 && jms == 0) jms = 1;
         ff_print("  ");
         ff_print(j->name);
         ff_print(": ");
         ff_print_size(j->done);
         ff_print(" in ");
-        ff_print_secs(elapsed);
+        ff_print_secs(jms);
         ff_print(" (");
-        ff_print_speed(j->done, elapsed);
+        ff_print_speed(j->done, jms);
         ff_print(")\n");
     }
     ff_print("done: ");
@@ -1618,7 +1801,9 @@ static int ff_run_jobs(void) {
     ff_print_size(g_total_done);
     ff_print(" in ");
     ff_print_secs(elapsed);
-    ff_print("\n");
+    ff_print(" (");
+    ff_print_speed(g_total_done, elapsed);
+    ff_print(")\n");
 
     ff_free(g_chunks, (size_t)g_max_chunks * sizeof(chunk_t));
     g_chunks = NULL;

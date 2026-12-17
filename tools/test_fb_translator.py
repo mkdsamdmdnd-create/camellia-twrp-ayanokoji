@@ -362,9 +362,9 @@ fastboot $* reboot
         check("exec patches vbmeta_system_a flags=3 + AVB hash", verify_vbmeta(os.path.join(bn1, "vbmeta_system_a"), vbs_aux))
         tlog = open(tools["tool_log"]).read()
         check("exec sets active slot via payload_tool", "payload_tool setslot a" in tlog and "no payload_tool/bootctl available" not in out_e)
-        check("exec unmounts /metadata before mke2fs -F",
-              "umount /metadata" in tlog and "mke2fs -t ext4 -F" in tlog and
-              tlog.index("umount /metadata") < tlog.index("mke2fs -t ext4 -F"))
+        check("exec raw-erases metadata without mke2fs",
+              "umount /metadata" in tlog and "mke2fs" not in tlog and
+              open(os.path.join(bn1, "metadata"), "rb").read() == b"\x00" * (1024 * 1024))
         check("exec leaves preloader & seccfg untouched",
               open(os.path.join(bn1, "preloader"), "rb").read() == b"\xA5" * 262144 and
               open(os.path.join(bn1, "seccfg"), "rb").read() == b"\xA5" * 262144)
@@ -512,6 +512,88 @@ fastboot -w
         check("/sdcard1 exec exits 0", res_ext_e.returncode == 0)
         check("/sdcard1 exec calls umount /data", "umount /data" in log_after7)
         check("/sdcard1 exec flashes userdata byte-for-byte", open(os.path.join(bn7, "userdata"), "rb").read(len(ud6)) == ud6)
+
+        # ---- 7. erase vs format, spaces in paths, -s/--skip-reboot/flash:raw, bad RAR5, super slot mismatch ----
+        r8 = os.path.join(td, "root8")
+        bn8 = make_root(r8)
+        make_file(os.path.join(bn8, "metadata"), 1024 * 1024, b"\x55")
+        sp_dir = os.path.join(td, "my rom folder")
+        sp_imgs = os.path.join(sp_dir, "my images")
+        os.makedirs(sp_imgs, exist_ok=True)
+        boot8 = os.urandom(256 * 1024)
+        open(os.path.join(sp_imgs, "boot image.img"), "wb").write(boot8)
+        sp_sh = os.path.join(sp_dir, "my flash script.sh")
+        open(sp_sh, "w").write("""#!/bin/bash
+fastboot -s SERIAL123 --skip-reboot flash:raw boot "my images/boot image.img"
+fastboot flash:raw boot kernel.img ramdisk.img
+fastboot erase metadata
+""")
+        os.chmod(sp_sh, 0o755)
+        log_b8 = len(open(tools["tool_log"]).read())
+        res8 = run_runner(tools, r8, "exec", sp_sh)
+        out8 = res8.stdout + res8.stderr
+        log_a8 = open(tools["tool_log"]).read()[log_b8:]
+        check("spaces + -s + flash:raw exec exits 0", res8.returncode == 0, out8.strip()[:200])
+        check("spaces + flash:raw flashes boot_a byte-for-byte", open(os.path.join(bn8, "boot_a"), "rb").read(len(boot8)) == boot8)
+        check("2-arg flash:raw skipped cleanly", "SKIPPED flash:raw boot" in out8)
+        check("erase metadata raw-zeroes 0x55 bytes without mke2fs",
+              open(os.path.join(bn8, "metadata"), "rb").read() == b"\x00" * (1024 * 1024) and "mke2fs" not in log_a8 and "umount /metadata" in log_a8)
+
+        # Explicit format:ext4 metadata invokes mke2fs -t ext4 -F after umount /metadata
+        fmt_sh = os.path.join(td, "fmt_meta.sh")
+        open(fmt_sh, "w").write("#!/bin/bash\nfastboot format:ext4 metadata\n")
+        os.chmod(fmt_sh, 0o755)
+        log_bf = len(open(tools["tool_log"]).read())
+        res_f = run_runner(tools, r8, "exec", fmt_sh)
+        log_af = open(tools["tool_log"]).read()[log_bf:]
+        check("format:ext4 metadata unmounts and runs mke2fs -t ext4 -F",
+              res_f.returncode == 0 and "umount /metadata" in log_af and "mke2fs -t ext4 -F" in log_af and
+              log_af.index("umount /metadata") < log_af.index("mke2fs -t ext4 -F"))
+
+        # Truncated/corrupt RAR5 archive fails cleanly and cleans up temp dir
+        bad_rar_dir = os.path.join(td, "bad_rar_dir")
+        os.makedirs(bad_rar_dir, exist_ok=True)
+        bad_rar = os.path.join(bad_rar_dir, "broken.rar")
+        open(bad_rar, "wb").write(b"Rar!\x1a\x07\x01\x00\xDE\xAD\xBE\xEF")
+        res_br = run_runner(tools, r8, "exec", bad_rar)
+        out_br = res_br.stdout + res_br.stderr
+        check("corrupt RAR5 fails cleanly", res_br.returncode != 0 and "malformed or truncated RAR archive" in out_br)
+        check("corrupt RAR5 cleans up .twrp_extract_*", not any(x.startswith(".twrp_extract_") for x in os.listdir(bad_rar_dir)))
+
+        # Post-super slot mismatch warning via mock lpmeta
+        lp_mismatch = os.path.join(td, "lpmeta_mismatch")
+        open(lp_mismatch, "w").write("""#!/usr/bin/env bash
+if [ "${1:-}" = "info" ]; then
+  if [ "${LP_SLOT:-0}" = "1" ]; then
+    printf 'PARTITION        SIZE  EXTENTS  RANGES\\n'
+    printf 'system_b     2500MiB        1   1M+2500M\\n'
+    printf 'GROUP            MAX     USED\\n'
+    printf 'main_b       8704MiB   2500MiB\\n'
+  else
+    printf 'PARTITION        SIZE  EXTENTS  RANGES\\n'
+    printf 'system_a        0MiB        0   (empty)\\n'
+    printf 'GROUP            MAX     USED\\n'
+    printf 'main_a       8704MiB      0MiB\\n'
+  fi
+fi
+""")
+        os.chmod(lp_mismatch, 0o755)
+        r9 = os.path.join(td, "root9")
+        bn9 = make_root(r9)
+        sup_dir = os.path.join(td, "sup9")
+        os.makedirs(sup_dir, exist_ok=True)
+        open(os.path.join(sup_dir, "super.img"), "wb").write(os.urandom(1024 * 1024))
+        sup_sh = os.path.join(sup_dir, "flash_all.sh")
+        open(sup_sh, "w").write("#!/bin/bash\nfastboot flash super super.img\n")
+        os.chmod(sup_sh, 0o755)
+        tools_mm = dict(tools, lpmeta=lp_mismatch)
+        res9 = run_runner(tools_mm, r9, "exec", sup_sh, slot="_a")
+        out9 = res9.stdout + res9.stderr
+        check("post-super slot check summary + empty target warning printed",
+              res9.returncode == 0 and
+              "SUPER slot check (target _a): slot_a=0 parts (0 MiB), slot_b=1 parts (2500 MiB)" in out9 and
+              "WARNING: target slot _a has EMPTY logical partitions in super while slot _b is populated" in out9,
+              out9.strip()[-300:])
 
     finally:
         if keep:

@@ -50,18 +50,19 @@ SCRIPT_DIR=""
 HAD_ERROR=0
 BATCH_SEQ=0
 BATCH_HAS_USERDATA=0
+BATCH_HAS_SUPER=0
 declare -a BATCH_LINES=()
 declare -a SHIM_ARGS=()
 
 cleanup() {
-    if [ -n "$SOURCE_TMP" ] && [ -d "$SOURCE_TMP" ]; then
+    if [ -n "${SOURCE_TMP:-}" ] && [ -d "$SOURCE_TMP" ]; then
         rm -rf "$SOURCE_TMP" 2>/dev/null || true
     fi
-    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+    if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT INT TERM HUP
 
 err() { printf 'ERROR: %s\n' "$*" >&2; }
 note() { printf 'NOTE: %s\n' "$*"; }
@@ -255,7 +256,7 @@ do_shim() {
         a=${args[$i]}
         case "$a" in
             --set-active=*|--slot=*) i=$((i + 1)) ;;
-            --set-active|--slot|-s|-S|-c) i=$((i + 2)) ;;
+            --set-active|--slot|-s|-S|-c|--cmdline|--base|--os-version|--os-patch-level|--kernel-offset|--ramdisk-offset|--tags-offset|--dtb|--dtb-offset|--header-version|--page-size) i=$((i + 2)) ;;
             -*) i=$((i + 1)) ;;
             *) cmd=$a; i=$((i + 1)); break ;;
         esac
@@ -557,11 +558,31 @@ fb_wipe_userdata() {
 }
 
 fb_erase_other() {
-    local dev=$1
+    local dev=$1 base=${2:-}
+    fb_umount_part "$base" "$dev"
     if [ -n "$BLKDISCARD_BIN" ] && [ -x "$BLKDISCARD_BIN" ]; then
         "$BLKDISCARD_BIN" "$dev" 2>/dev/null && return 0
     fi
-    dd if=/dev/zero of="$dev" bs=4096 count=256 conv=notrunc 2>/dev/null
+    local sz=0
+    if [ -b "$dev" ] && command -v blockdev >/dev/null 2>&1; then
+        sz=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
+    elif [ -f "$dev" ]; then
+        sz=$(wc -c < "$dev" 2>/dev/null || echo 0)
+    fi
+    if [ "${sz:-0}" -gt 0 ] && [ "$sz" -le 67108864 ]; then
+        local blk=4096
+        local cnt=$((sz / blk))
+        if [ "$cnt" -gt 0 ]; then
+            dd if=/dev/zero of="$dev" bs="$blk" count="$cnt" conv=notrunc 2>/dev/null || return 1
+        fi
+        local rem=$((sz - cnt * blk))
+        if [ "$rem" -gt 0 ]; then
+            dd if=/dev/zero of="$dev" bs=1 seek=$((cnt * blk)) count="$rem" conv=notrunc 2>/dev/null || return 1
+        fi
+        return 0
+    fi
+    # Large partition: wipe first 16 MiB (headers, superblocks, encryption footers).
+    dd if=/dev/zero of="$dev" bs=65536 count=256 conv=notrunc 2>/dev/null
 }
 
 fb_lpmeta_run() {
@@ -637,14 +658,51 @@ fb_umount_data() {
     fb_umount_part "userdata" "${1:-}"
 }
 
+fb_verify_super_slots() {
+    local lbin="" cand=""
+    for cand in "$LPMETA_BIN" /system/bin/lpmeta /sbin/lpmeta; do
+        [ -n "$cand" ] && [ -x "$cand" ] && { lbin=$cand; break; }
+    done
+    [ -z "$lbin" ] && lbin=$(command -v lpmeta 2>/dev/null || true)
+    [ -n "$lbin" ] || return 0
+    local super_arg=""
+    if [ -n "$FB_ROOT" ]; then
+        super_arg=$(fb_resolve_dev "super" "$CUR_SLOT_LETTER" 2>/dev/null || true)
+    fi
+    local info0="" info1=""
+    if [ -n "$super_arg" ]; then
+        info0=$(LP_SUPER="$super_arg" LP_SLOT=0 "$lbin" info 2>/dev/null || true)
+        info1=$(LP_SUPER="$super_arg" LP_SLOT=1 "$lbin" info 2>/dev/null || true)
+    else
+        info0=$(LP_SLOT=0 "$lbin" info 2>/dev/null || true)
+        info1=$(LP_SLOT=1 "$lbin" info 2>/dev/null || true)
+    fi
+    [ -z "$info0" ] && [ -z "$info1" ] && return 0
+    local awk_prog='/^GROUP/{exit} /^PARTITION/{in_p=1; next} in_p && $2 ~ /^[0-9]+MiB$/ && $3 ~ /^[0-9]+$/ { ext=$3+0; sz=$2; gsub(/[^0-9]/,"",sz); if (ext>0 && sz+0>0) { c++; m+=sz } } END { printf "%d %d", c+0, m+0 }'
+    local s0 s1 c0 m0 c1 m1
+    s0=$(printf '%s\n' "$info0" | awk "$awk_prog")
+    s1=$(printf '%s\n' "$info1" | awk "$awk_prog")
+    c0=${s0% *}; m0=${s0#* }
+    c1=${s1% *}; m1=${s1#* }
+    printf 'SUPER slot check (target _%s): slot_a=%s parts (%s MiB), slot_b=%s parts (%s MiB)\n' \
+        "$CUR_SLOT_LETTER" "$c0" "$m0" "$c1" "$m1"
+    if [ "$CUR_SLOT_LETTER" = "a" ] && [ "$c0" -eq 0 ] && [ "$c1" -gt 0 ]; then
+        printf 'WARNING: target slot _a has EMPTY logical partitions in super while slot _b is populated (%s parts, %s MiB)!\n' "$c1" "$m1"
+    elif [ "$CUR_SLOT_LETTER" = "b" ] && [ "$c1" -eq 0 ] && [ "$c0" -gt 0 ]; then
+        printf 'WARNING: target slot _b has EMPTY logical partitions in super while slot _a is populated (%s parts, %s MiB)!\n' "$c0" "$m0"
+    fi
+}
+
 flush_batch() {
     if [ ${#BATCH_LINES[@]} -eq 0 ]; then
         BATCH_HAS_USERDATA=0
+        BATCH_HAS_SUPER=0
         return 0
     fi
     if [ "$RUN_MODE" != "exec" ]; then
         BATCH_LINES=()
         BATCH_HAS_USERDATA=0
+        BATCH_HAS_SUPER=0
         return 0
     fi
     if [ "$BATCH_HAS_USERDATA" = 1 ] && [ "$(fb_source_storage_kind)" = "external" ]; then
@@ -659,9 +717,12 @@ flush_batch() {
     if ! "$FF_BIN" batch "${args[@]}" "$mf"; then
         err "batch flash failed"
         HAD_ERROR=1
+    elif [ "$BATCH_HAS_SUPER" = 1 ]; then
+        fb_verify_super_slots
     fi
     BATCH_LINES=()
     BATCH_HAS_USERDATA=0
+    BATCH_HAS_SUPER=0
 }
 
 run_ff_command() {
@@ -672,7 +733,14 @@ run_ff_command() {
     if [ "$which" = "plan" ]; then
         "$FF_BIN" scan "${args[@]}" "$input"
     else
-        "$FF_BIN" flash "${args[@]}" "$input"
+        local rc=0
+        "$FF_BIN" flash "${args[@]}" "$input" || rc=$?
+        if [ $rc -eq 0 ]; then
+            if [ -f "$input/super.img" ] || [ -f "$(dirname "$input")/super.img" ]; then
+                fb_verify_super_slots
+            fi
+        fi
+        return $rc
     fi
 }
 
@@ -790,6 +858,7 @@ handle_flash() {
         printf 'FLASH %s slot=%s flags=%s file=%s\n' "$part" "$ts" "$flagstr" "$file"
         if [ "$RUN_MODE" = "exec" ]; then
             [ "$base" = "userdata" ] && BATCH_HAS_USERDATA=1
+            [ "$base" = "super" ] && BATCH_HAS_SUPER=1
             BATCH_LINES+=("$(printf '%s\t%s\t%s\t%s' "$part" "$ts" "$flagstr" "$file")")
         fi
     done
@@ -813,14 +882,13 @@ handle_erase() {
     local letter=$CUR_SLOT_LETTER
     [ "$OPT_SLOT" = "a" ] || [ "$OPT_SLOT" = "b" ] && letter=$OPT_SLOT
     if [ "$base" = "metadata" ]; then
-        printf 'WARNING: metadata will be wiped (mke2fs -t ext4)\n'
-        printf 'FORMAT %s fs=ext4\n' "$part"
+        printf 'WARNING: metadata will be wiped (raw erase)\n'
+        printf 'ERASE %s\n' "$part"
         if [ "$RUN_MODE" = "exec" ]; then
             local dev=""
             if dev=$(fb_resolve_dev "$part" "$letter"); then
-                fb_umount_part "$base" "$dev"
-                if ! "$MKE2FS_BIN" -t ext4 -F "$dev"; then
-                    err "format metadata failed"; HAD_ERROR=1
+                if ! fb_erase_other "$dev" "$base"; then
+                    err "erase metadata failed"; HAD_ERROR=1
                 fi
             else
                 printf 'SKIPPED erase %s (no matching partition)\n' "$part"
@@ -834,13 +902,13 @@ handle_erase() {
             printf 'DEFERRED: userdata wipe/flash (source is on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
             return 0
         fi
-        printf 'WIPE %s\n' "$part"
+        printf 'ERASE %s\n' "$part"
         if [ "$RUN_MODE" = "exec" ]; then
             [ "$(fb_source_storage_kind)" = "external" ] && fb_umount_data
             local dev=""
             if dev=$(fb_resolve_dev "$part" "$letter"); then
-                if ! fb_wipe_userdata "$dev"; then
-                    err "wipe userdata failed"; HAD_ERROR=1
+                if ! fb_erase_other "$dev" "$base"; then
+                    err "erase userdata failed"; HAD_ERROR=1
                 fi
             else
                 printf 'SKIPPED erase %s (no matching partition)\n' "$part"
@@ -852,8 +920,7 @@ handle_erase() {
     if [ "$RUN_MODE" = "exec" ]; then
         local dev=""
         if dev=$(fb_resolve_dev "$part" "$letter"); then
-            fb_umount_part "$base" "$dev"
-            if ! fb_erase_other "$dev"; then
+            if ! fb_erase_other "$dev" "$base"; then
                 err "erase $part failed"; HAD_ERROR=1
             fi
         else
@@ -909,27 +976,25 @@ handle_wipe() {
     local src_kind=""
     src_kind=$(fb_source_storage_kind)
     printf 'WARNING: userdata will be wiped (clean data format)\n'
-    printf 'WARNING: metadata will be wiped (mke2fs -t ext4)\n'
+    printf 'WARNING: metadata will be wiped (raw erase)\n'
     if [ "$src_kind" = "internal" ]; then
         printf 'DEFERRED: userdata wipe/flash (source is on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
     else
-        printf 'WIPE userdata\n'
+        printf 'ERASE userdata\n'
     fi
-    printf 'FORMAT metadata fs=ext4\n'
+    printf 'ERASE metadata\n'
     if [ "$RUN_MODE" = "exec" ]; then
         local dev=""
         if dev=$(fb_resolve_dev "metadata" "$CUR_SLOT_LETTER"); then
-            fb_umount_part "metadata" "$dev"
-            "$MKE2FS_BIN" -t ext4 -F "$dev" || { err "format metadata failed"; HAD_ERROR=1; }
+            fb_erase_other "$dev" "metadata" || { err "erase metadata failed"; HAD_ERROR=1; }
         else
-            printf 'SKIPPED format metadata (no matching partition)\n'
+            printf 'SKIPPED erase metadata (no matching partition)\n'
         fi
         if [ "$src_kind" != "internal" ]; then
-            [ "$src_kind" = "external" ] && fb_umount_data
             if dev=$(fb_resolve_dev "userdata" "$CUR_SLOT_LETTER"); then
-                fb_wipe_userdata "$dev" || { err "wipe userdata failed"; HAD_ERROR=1; }
+                fb_erase_other "$dev" "userdata" || { err "erase userdata failed"; HAD_ERROR=1; }
             else
-                printf 'SKIPPED wipe userdata (no matching partition)\n'
+                printf 'SKIPPED erase userdata (no matching partition)\n'
             fi
         fi
     fi
@@ -1038,6 +1103,7 @@ handle_invocation() {
     OPT_DISABLE=0
     OPT_SLOT=""
     OPT_W=0
+    OPT_SKIP_REBOOT=0
     local setactive=""
     while [ $i -lt $n ]; do
         a=${args[$i]}
@@ -1048,8 +1114,9 @@ handle_invocation() {
             --slot) OPT_SLOT=${args[$((i + 1))]:-}; i=$((i + 2)) ;;
             --disable-verity) OPT_DV=1; i=$((i + 1)) ;;
             --disable-verification) OPT_DISABLE=1; i=$((i + 1)) ;;
+            --skip-reboot) OPT_SKIP_REBOOT=1; i=$((i + 1)) ;;
             -w) OPT_W=1; i=$((i + 1)) ;;
-            -s|-S|-c|--cmdline|--base|--os-version|--os-patch-level) i=$((i + 2)) ;;
+            -s|-S|-c|--cmdline|--base|--os-version|--os-patch-level|--kernel-offset|--ramdisk-offset|--tags-offset|--dtb|--dtb-offset|--header-version|--page-size) i=$((i + 2)) ;;
             -*) i=$((i + 1)) ;;
             *) pos+=("$a"); i=$((i + 1)) ;;
         esac
@@ -1084,6 +1151,13 @@ handle_invocation() {
             ;;
         flash)
             handle_flash "$p1" "$p2"
+            ;;
+        flash:raw)
+            if [ -n "${pos[3]:-}" ]; then
+                printf 'SKIPPED flash:raw %s (raw kernel+ramdisk assembly unsupported; pass packed .img)\n' "$p1"
+            else
+                handle_flash "$p1" "$p2"
+            fi
             ;;
         erase)
             handle_erase "$p1"
@@ -1218,8 +1292,9 @@ run_rar_script() {
         check_space_for_rar "$rar" "$need" || return 1
         printf 'Extracting archive to %s\n' "$SOURCE_TMP"
         if ! "$UNRAR_BIN" x -y -o"$SOURCE_TMP" "$rar" > "$WORK_DIR/unrar.log" 2>&1; then
-            err "archive extraction failed"
+            err "malformed or truncated RAR archive ($rar): extraction failed"
             tail -n 20 "$WORK_DIR/unrar.log" >&2 2>/dev/null || true
+            rm -rf "$SOURCE_TMP" 2>/dev/null || true
             return 1
         fi
         if [ ! -f "$extracted" ] && [ -f "$SOURCE_TMP/$base" ]; then
@@ -1251,8 +1326,9 @@ run_rar_payload() {
     check_space_for_rar "$rar" "$need" || return 1
     printf 'Extracting %s to %s\n' "$entry" "$SOURCE_TMP"
     if ! "$UNRAR_BIN" e -y -o"$SOURCE_TMP" "$rar" "$entry" > "$WORK_DIR/unrar.log" 2>&1; then
-        err "payload extraction failed"
+        err "malformed or truncated RAR archive ($rar): payload extraction failed"
         tail -n 20 "$WORK_DIR/unrar.log" >&2 2>/dev/null || true
+        rm -rf "$SOURCE_TMP" 2>/dev/null || true
         return 1
     fi
     local pfile="$SOURCE_TMP/$pbase"
@@ -1330,8 +1406,9 @@ run_rar() {
     local slt="$WORK_DIR/rar_slt.txt"
     local list="$WORK_DIR/rar_list.tsv"
     if ! "$UNRAR_BIN" l -slt "$rar" > "$slt" 2>"$WORK_DIR/rar_err.txt"; then
-        err "cannot list archive: $rar"
+        err "malformed or truncated RAR archive ($rar): cannot list contents"
         sed 's/^/  /' "$WORK_DIR/rar_err.txt" >&2 2>/dev/null || true
+        rm -rf "$SOURCE_TMP" 2>/dev/null || true
         return 1
     fi
     rar_parse_list "$slt" "$list"

@@ -81,10 +81,20 @@ static inline long sys4(long nr, long a0, long a1, long a2, long a3) {
 }
 #endif
 
+static void write_all_fd(int fd, const char *s, long n) {
+    long off = 0;
+    while (off < n) {
+        long w = sys3(SYS_write, fd, (long)(s + off), n - off);
+        if (w == -4) continue;
+        if (w <= 0) break;
+        off += w;
+    }
+}
+
 static void write_str(int fd, const char *s) {
     long n = 0;
     while (s[n]) n++;
-    if (n > 0) sys3(SYS_write, fd, (long)s, n);
+    if (n > 0) write_all_fd(fd, s, n);
 }
 
 static void write_uint(int fd, uint32_t v) {
@@ -101,7 +111,7 @@ static void write_uint(int fd, uint32_t v) {
         }
         while (j > 0) buf[i++] = tmp[--j];
     }
-    sys3(SYS_write, fd, (long)buf, i);
+    write_all_fd(fd, buf, i);
 }
 
 static int str_eq(const char *a, const char *b) {

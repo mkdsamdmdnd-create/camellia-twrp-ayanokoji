@@ -174,9 +174,19 @@ static unsigned str_len(const char *s) {
     return n;
 }
 
+static void write_all_fd(int fd, const char *s, unsigned n) {
+    unsigned off = 0;
+    while (off < n) {
+        long w = sys3(SYS_write, fd, (long)(s + off), (long)(n - off));
+        if (w == -4) continue;
+        if (w <= 0) break;
+        off += (unsigned)w;
+    }
+}
+
 static void write_str(int fd, const char *s) {
     unsigned n = str_len(s);
-    if (n > 0) sys3(SYS_write, fd, (long)s, (long)n);
+    if (n > 0) write_all_fd(fd, s, n);
 }
 
 static void write_u64(int fd, uint64_t v) {
@@ -192,7 +202,7 @@ static void write_u64(int fd, uint64_t v) {
         }
         while (j > 0) buf[i++] = tmp[--j];
     }
-    sys3(SYS_write, fd, (long)buf, i);
+    write_all_fd(fd, buf, (unsigned)i);
 }
 
 static int str_eq(const char *a, const char *b) {
