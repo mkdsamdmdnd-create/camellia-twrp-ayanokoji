@@ -43,6 +43,7 @@ TARGET_PATH=""
 GETVAR_VAR=""
 CUR_SLOT_LETTER=a
 CUR_SLOT_SUFFIX=_a
+RAW_SOURCE_KIND="other"
 FF_THREADS=${FF_THREADS:-8}
 WORK_DIR=""
 SOURCE_TMP=""
@@ -54,6 +55,8 @@ HAD_ERROR=0
 BATCH_SEQ=0
 BATCH_HAS_USERDATA=0
 BATCH_HAS_SUPER=0
+AUTO_WIPE_USERDATA=0
+AUTO_WIPE_SLOT=a
 declare -a BATCH_LINES=()
 declare -a SHIM_ARGS=()
 
@@ -607,15 +610,23 @@ capture_script() {
 
 # ---------------- execution helpers ----------------
 
+fb_format_userdata_android() {
+    local dev=$1
+    if [ -x "$MAKEF2FS_BIN" ]; then
+        if "$MAKEF2FS_BIN" -f -g android -O extra_attr,project_quota,inode_checksum,sb_checksum "$dev" 2>/dev/null; then
+            return 0
+        fi
+        "$MAKEF2FS_BIN" -f -g android "$dev"
+        return $?
+    fi
+    "$MKE2FS_BIN" -t ext4 -F "$dev"
+}
+
 fb_format_dev() {
     local dev=$1 fs=${2:-ext4}
     case "$fs" in
         f2fs)
-            if [ -x "$MAKEF2FS_BIN" ]; then
-                "$MAKEF2FS_BIN" -f "$dev"
-            else
-                "$MKE2FS_BIN" -t f2fs -F "$dev"
-            fi
+            fb_format_userdata_android "$dev"
             ;;
         *)
             "$MKE2FS_BIN" -t "$fs" -F "$dev"
@@ -624,17 +635,11 @@ fb_format_dev() {
 }
 
 fb_wipe_userdata() {
-    local dev=$1
-    if [ -x "$MAKEF2FS_BIN" ]; then
-        "$MAKEF2FS_BIN" -f "$dev"
-    else
-        "$MKE2FS_BIN" -t ext4 -F "$dev"
-    fi
+    fb_format_userdata_android "$1"
 }
 
-fb_erase_other() {
-    local dev=$1 base=${2:-}
-    fb_umount_part "$base" "$dev"
+fb_raw_wipe_block() {
+    local dev=$1
     if [ -n "$BLKDISCARD_BIN" ] && [ -x "$BLKDISCARD_BIN" ]; then
         "$BLKDISCARD_BIN" "$dev" 2>/dev/null && return 0
     fi
@@ -658,6 +663,12 @@ fb_erase_other() {
     fi
     # Large partition: wipe first 16 MiB (headers, superblocks, encryption footers).
     dd if=/dev/zero of="$dev" bs=65536 count=256 conv=notrunc 2>/dev/null
+}
+
+fb_erase_other() {
+    local dev=$1 base=${2:-}
+    fb_umount_part "$base" "$dev"
+    fb_raw_wipe_block "$dev"
 }
 
 fb_lpmeta_run() {
@@ -895,6 +906,73 @@ do_set_active() {
     CUR_SLOT_SUFFIX="_$letter"
 }
 
+fb_record_userdata_deferral() {
+    local slot_letter=${1:-$CUR_SLOT_LETTER}
+    if [ "$RAW_SOURCE_KIND" = "internal" ]; then
+        printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+        return 0
+    fi
+    AUTO_WIPE_USERDATA=1
+    AUTO_WIPE_SLOT=$slot_letter
+    printf 'DEFERRED (post-flash auto-format queued): userdata F2FS (android+project_quota) & metadata raw-erase after /sdcard temp cleanup\n'
+}
+
+fb_post_flash_userdata_cleanup() {
+    if [ "$RUN_MODE" != "exec" ] || [ "$AUTO_WIPE_USERDATA" != 1 ]; then
+        return 0
+    fi
+    # Step (a): delete extraction temp dir first so nothing holds /sdcard open.
+    if [ -n "${SOURCE_TMP:-}" ] && [ -d "$SOURCE_TMP" ]; then
+        rm -rf "$SOURCE_TMP" 2>/dev/null || true
+    fi
+    SOURCE_TMP=""
+    if [ -n "${EXTRACT_DIR:-}" ] && [ -d "$EXTRACT_DIR" ]; then
+        rm -rf "$EXTRACT_DIR" 2>/dev/null || true
+    fi
+    EXTRACT_DIR=""
+
+    if [ "$HAD_ERROR" != 0 ]; then
+        printf 'DEFERRED: userdata wipe/flash (skipped because earlier flash/slot step reported an error)\n'
+        return 0
+    fi
+    if [ "$RAW_SOURCE_KIND" = "internal" ]; then
+        printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+        return 0
+    fi
+
+    cd / 2>/dev/null || true
+    sync 2>/dev/null || true
+    local mp=""
+    for mp in /sdcard /data/media/0 /data/media /data /metadata; do
+        if [ -n "${UMOUNT_BIN:-}" ]; then
+            "$UMOUNT_BIN" "$mp" >/dev/null 2>&1 || true
+        else
+            umount "$mp" >/dev/null 2>&1 || true
+        fi
+    done
+
+    local mounts_file="/proc/mounts"
+    [ -n "$FB_ROOT" ] && mounts_file="${FB_ROOT%/}/proc/mounts"
+    if [ -r "$mounts_file" ] && grep -qE '[[:space:]]/(data|metadata)([[:space:]]|$)' "$mounts_file" 2>/dev/null; then
+        printf 'DEFERRED: userdata wipe/flash (/data or /metadata still mounted — run Wipe -> Format Data in TWRP after flashing)\n'
+        return 0
+    fi
+
+    local ud_dev="" md_dev=""
+    if ud_dev=$(fb_resolve_dev "userdata" "$AUTO_WIPE_SLOT"); then
+        fb_raw_wipe_block "$ud_dev" || { err "discard/zero userdata failed"; HAD_ERROR=1; return 1; }
+        fb_format_userdata_android "$ud_dev" || { err "format userdata failed"; HAD_ERROR=1; return 1; }
+    else
+        printf 'SKIPPED auto-format userdata (no matching partition)\n'
+    fi
+    if md_dev=$(fb_resolve_dev "metadata" "$AUTO_WIPE_SLOT"); then
+        fb_raw_wipe_block "$md_dev" || { err "raw-erase metadata failed"; HAD_ERROR=1; return 1; }
+    fi
+    cd / 2>/dev/null || true
+    sync 2>/dev/null || true
+    printf 'DONE: userdata formatted (F2FS android+project_quota) & metadata raw-erased — ready to reboot without PC\n'
+}
+
 handle_flash() {
     local part=${1:-}
     local file=${2:-}
@@ -913,7 +991,7 @@ handle_flash() {
     if [ "$base" = "userdata" ]; then
         printf 'WARNING: userdata will be wiped\n'
         if [ "$(fb_source_storage_kind)" = "internal" ]; then
-            printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+            fb_record_userdata_deferral "$CUR_SLOT_LETTER"
             return 0
         fi
     fi
@@ -983,7 +1061,7 @@ handle_erase() {
     if [ "$base" = "userdata" ]; then
         printf 'WARNING: userdata will be wiped (clean data format)\n'
         if [ "$(fb_source_storage_kind)" = "internal" ]; then
-            printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+            fb_record_userdata_deferral "$letter"
             return 0
         fi
         printf 'ERASE %s\n' "$part"
@@ -1031,7 +1109,7 @@ handle_format() {
     if [ "$base" = "userdata" ]; then
         printf 'WARNING: userdata will be wiped (clean data format)\n'
         if [ "$(fb_source_storage_kind)" = "internal" ]; then
-            printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+            fb_record_userdata_deferral "$CUR_SLOT_LETTER"
             return 0
         fi
     fi
@@ -1062,7 +1140,7 @@ handle_wipe() {
     printf 'WARNING: userdata will be wiped (clean data format)\n'
     printf 'WARNING: metadata will be wiped (raw erase)\n'
     if [ "$src_kind" = "internal" ]; then
-        printf 'DEFERRED: userdata wipe/flash (working files are on /sdcard — run Wipe -> Format Data in TWRP after flashing)\n'
+        fb_record_userdata_deferral "$CUR_SLOT_LETTER"
     else
         printf 'ERASE userdata\n'
     fi
@@ -1393,6 +1471,7 @@ run_rar_script() {
     fi
     capture_script "$extracted" "$kind"
     process_queue
+    fb_post_flash_userdata_cleanup
     return 0
 }
 
@@ -1586,6 +1665,7 @@ main() {
         exit 1
     fi
     make_work_dir
+    RAW_SOURCE_KIND=$(fb_classify_path "$TARGET_PATH")
     run_target
     local rc=$?
     if [ "$RUN_MODE" = "exec" ] && [ "$HAD_ERROR" != 0 ]; then

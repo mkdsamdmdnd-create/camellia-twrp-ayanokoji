@@ -653,6 +653,8 @@ fi
 
         r11 = os.path.join(td, "root11")
         bn11 = make_root(r11)
+        make_file(os.path.join(bn11, "metadata"), 1024 * 1024, b"\x55")
+        make_file(os.path.join(bn11, "userdata"), 4 * 1024 * 1024, b"\x77")
         os.makedirs(os.path.join(r11, "sdcard"), exist_ok=True)
         sd11 = os.path.join(r11, "sdcard1", "roms")
         os.makedirs(sd11, exist_ok=True)
@@ -679,12 +681,12 @@ fi
         log_b11 = len(open(tools["tool_log"]).read())
         res11_p = run_runner(tools_spy, r11, "plan", arch11, slot="_a")
         out11_p = res11_p.stdout + res11_p.stderr
-        check("sdcard1->sdcard plan prefers internal /sdcard + defers userdata",
+        check("sdcard1->sdcard plan prefers internal /sdcard + queues auto-format",
               res11_p.returncode == 0 and
               "/sdcard/.twrp_extract_" in out11_p and
               "(fast internal storage)" in out11_p and
               "WARNING: userdata will be wiped" in out11_p and
-              "DEFERRED: userdata wipe/flash (working files are on /sdcard" in out11_p,
+              "DEFERRED (post-flash auto-format queued): userdata F2FS (android+project_quota) & metadata raw-erase" in out11_p,
               out11_p.strip()[:300])
         check("sdcard1->sdcard plan cleans /sdcard/.twrp_extract_*",
               not any(n.startswith(".twrp_extract_") for n in os.listdir(os.path.join(r11, "sdcard"))))
@@ -699,11 +701,15 @@ fi
         check("7zz/unrar receives -mmt=8 multi-threading flag", "-mmt=8" in log_a11)
         check("sdcard1->sdcard exec flashes boot_a byte-for-byte",
               open(os.path.join(bn11, "boot_a"), "rb").read(len(boot11)) == boot11)
-        check("sdcard1->sdcard exec skips userdata while working on /sdcard",
-              open(os.path.join(bn11, "userdata"), "rb").read(len(ud11)) == b"\x00" * len(ud11) and
-              "umount /data" not in log_a11)
-        check("sdcard1->sdcard exec cleans /sdcard/.twrp_extract_*",
-              not any(n.startswith(".twrp_extract_") for n in os.listdir(os.path.join(r11, "sdcard"))))
+        check("sdcard1->sdcard exec cleans /sdcard/.twrp_extract_* before umount & auto-formats userdata + erases metadata",
+              not any(n.startswith(".twrp_extract_") for n in os.listdir(os.path.join(r11, "sdcard"))) and
+              all(u in log_a11 for u in ("umount /sdcard", "umount /data/media", "umount /data", "umount /metadata")) and
+              "make_f2fs -f -g android -O extra_attr,project_quota,inode_checksum,sb_checksum" in log_a11 and
+              "mke2fs" not in log_a11 and
+              open(os.path.join(bn11, "userdata"), "rb").read(65536) == b"\x00" * 65536 and
+              open(os.path.join(bn11, "metadata"), "rb").read() == b"\x00" * (1024 * 1024) and
+              "DONE: userdata formatted (F2FS android+project_quota) & metadata raw-erased" in out11_e,
+              out11_e.strip()[-300:])
 
         # Fallback case 1: /sdcard lacks free space -> falls back to /sdcard1, unmounts /data, flashes userdata
         r12 = os.path.join(td, "root12")
@@ -752,6 +758,48 @@ fi
               "fallback: /sdcard unmounted or not writable" in out13_p and
               "/sdcard1/roms/.twrp_extract_" in out13_p,
               out13_p.strip()[:250])
+
+        # ---- 10. Source archive directly on /sdcard STILL defers userdata & safety guard when /data still mounted ----
+        r14 = os.path.join(td, "root14")
+        bn14 = make_root(r14)
+        make_file(os.path.join(bn14, "userdata"), 4 * 1024 * 1024, b"\x77")
+        sd14_roms = os.path.join(r14, "sdcard", "roms")
+        os.makedirs(sd14_roms, exist_ok=True)
+        arch14 = os.path.join(sd14_roms, os.path.basename(arch11))
+        shutil.copy2(arch11, arch14)
+        log_b14 = len(open(tools["tool_log"]).read())
+        res14_e = run_runner(tools_spy, r14, "exec", arch14, slot="_a")
+        out14_e = res14_e.stdout + res14_e.stderr
+        log_a14 = open(tools["tool_log"]).read()[log_b14:]
+        check("archive directly on /sdcard still defers userdata cleanly",
+              res14_e.returncode == 0 and
+              "DEFERRED: userdata wipe/flash (working files are on /sdcard" in out14_e and
+              "make_f2fs" not in log_a14 and "umount /data" not in log_a14 and
+              open(os.path.join(bn14, "userdata"), "rb").read(65536) == b"\x77" * 65536 and
+              os.path.exists(arch14),
+              out14_e.strip()[-300:])
+
+        # Busy mount safety check: if /proc/mounts still lists /data after umount, do not force-format
+        r15 = os.path.join(td, "root15")
+        bn15 = make_root(r15)
+        make_file(os.path.join(bn15, "userdata"), 4 * 1024 * 1024, b"\x77")
+        os.makedirs(os.path.join(r15, "proc"), exist_ok=True)
+        open(os.path.join(r15, "proc", "mounts"), "w").write("/dev/block/sda99 /data f2fs rw 0 0\n")
+        os.makedirs(os.path.join(r15, "sdcard"), exist_ok=True)
+        sd15_ext = os.path.join(r15, "sdcard1", "roms")
+        os.makedirs(sd15_ext, exist_ok=True)
+        arch15 = os.path.join(sd15_ext, os.path.basename(arch11))
+        shutil.copy2(arch11, arch15)
+        log_b15 = len(open(tools["tool_log"]).read())
+        res15_e = run_runner(tools_spy, r15, "exec", arch15, slot="_a")
+        out15_e = res15_e.stdout + res15_e.stderr
+        log_a15 = open(tools["tool_log"]).read()[log_b15:]
+        check("busy /data still mounted aborts auto-format safely",
+              res15_e.returncode == 0 and
+              "/data or /metadata still mounted" in out15_e and
+              "make_f2fs" not in log_a15 and
+              open(os.path.join(bn15, "userdata"), "rb").read(65536) == b"\x77" * 65536,
+              out15_e.strip()[-300:])
 
     finally:
         if keep:
