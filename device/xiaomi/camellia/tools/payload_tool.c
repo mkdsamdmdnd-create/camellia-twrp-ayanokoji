@@ -36,9 +36,12 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -58,8 +61,11 @@
 #define SYS_munmap     215
 #define SYS_clone      220
 #define SYS_mmap       222
-#define SYS_fadvise64  223
-#define SYS_wait4      260
+#define SYS_fadvise64     223
+#define SYS_wait4         260
+#define SYS_clock_gettime 113
+#define SYS_sched_yield   124
+#define SYS_rt_sigaction  134
 
 #define SIGCHLD 17
 #define DEFAULT_JOBS 4
@@ -76,6 +82,7 @@
 
 #define PROT_READ     1
 #define PROT_WRITE    2
+#define MAP_SHARED    1
 #define MAP_PRIVATE   2
 #define MAP_ANONYMOUS 0x20
 #endif
@@ -226,6 +233,45 @@ static inline void *sys_mmap(size_t len) {
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (r < 0 && r >= -4095) return NULL;
     return (void *)r;
+#endif
+}
+static inline void *sys_mmap_shared(size_t len) {
+#ifdef __ANDROID_BUILD__
+    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+#else
+    int64_t r = sc6(SYS_mmap, 0, (int64_t)len, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (r < 0 && r >= -4095) return NULL;
+    return (void *)r;
+#endif
+}
+static inline void sys_sched_yield(void) {
+#ifdef __ANDROID_BUILD__
+    sched_yield();
+#else
+    sc6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+#endif
+}
+static void sys_ignore_sigpipe(void) {
+#ifdef __ANDROID_BUILD__
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPIPE, &sa, NULL);
+#else
+    struct {
+        uint64_t handler;
+        uint64_t flags;
+        uint64_t restorer;
+        uint64_t mask;
+    } ksa;
+    ksa.handler = 1ULL; /* SIG_IGN */
+    ksa.flags = 0;
+    ksa.restorer = 0;
+    ksa.mask = 0;
+    sc6(SYS_rt_sigaction, 13 /* SIGPIPE */, (int64_t)&ksa, 0, 8, 0, 0);
 #endif
 }
 static inline void sys_munmap(void *p, size_t len) {
@@ -1506,6 +1552,18 @@ static int parse_extent(const uint8_t *b, size_t len, extent_t *ext) {
 
 /* Offset of the payload inside the file (>0 when it sits inside a ZIP). */
 static uint64_t g_base = 0;
+static const char *g_root = "";
+static int g_status_fd = -1;
+static char **g_envp = NULL;
+
+static int starts_with(const char *s, const char *p);
+static void path_join(char *out, size_t cap, const char *a, const char *b);
+static uint64_t uptime_ms(void);
+
+static void resolve_path(char *out, size_t cap, const char *abs_path) {
+    if (g_root[0]) path_join(out, cap, g_root, abs_path);
+    else path_join(out, cap, "", abs_path);
+}
 
 static int open_payload(const char *path, int *out_fd, uint8_t **out_man,
                         size_t *out_mansz, uint64_t *out_dstart) {
@@ -1879,6 +1937,117 @@ static size_t put_u64(char *b, size_t cap, size_t i, uint64_t v) {
     return i;
 }
 
+typedef struct {
+    int status_fd;
+    volatile int lock;
+    volatile int pipe_broken;
+    int started;
+    uint32_t last_val;      /* 0..10000 -> 0.0000..1.0000 */
+    uint64_t last_emit_ms;
+    uint64_t flash_total;
+    volatile uint64_t flash_done;
+    uint64_t verify_total;
+    volatile uint64_t verify_done;
+    uint32_t flash_span;    /* 9000 when verify runs, 9900 otherwise */
+    uint32_t verify_span;   /* 900 when verify runs, 0 otherwise */
+} status_state_t;
+
+static status_state_t *g_status = NULL;
+
+static void format_set_progress(char *buf, uint32_t val10000) {
+    if (val10000 > 10000U) val10000 = 10000U;
+    static const char prefix[13] = "set_progress ";
+    for (int i = 0; i < 13; i++) buf[i] = prefix[i];
+    uint32_t whole = val10000 / 10000U;
+    uint32_t frac = val10000 % 10000U;
+    buf[13] = (char)('0' + whole);
+    buf[14] = '.';
+    buf[15] = (char)('0' + ((frac / 1000U) % 10U));
+    buf[16] = (char)('0' + ((frac / 100U) % 10U));
+    buf[17] = (char)('0' + ((frac / 10U) % 10U));
+    buf[18] = (char)('0' + (frac % 10U));
+    buf[19] = '\n';
+}
+
+static void status_emit_raw(status_state_t *st, uint32_t val, int force) {
+    if (!st || st->status_fd < 0 || st->pipe_broken) return;
+    while (__atomic_exchange_n(&st->lock, 1, __ATOMIC_ACQUIRE) != 0) sys_sched_yield();
+    if (!st->pipe_broken) {
+        uint64_t now = uptime_ms();
+        int should = 0;
+        if (force) {
+            if (!st->started || val > st->last_val) should = 1;
+        } else if (val > st->last_val) {
+            uint32_t diff = val - st->last_val;
+            if (diff >= 100U || (diff >= 10U && now - st->last_emit_ms >= 100ULL)) should = 1;
+        }
+        if (should) {
+            char line[20];
+            format_set_progress(line, val);
+            if (xwrite_fd(st->status_fd, line, sizeof(line)) < 0) {
+                st->pipe_broken = 1;
+            } else {
+                st->started = 1;
+                st->last_val = val;
+                st->last_emit_ms = now;
+            }
+        }
+    }
+    __atomic_store_n(&st->lock, 0, __ATOMIC_RELEASE);
+}
+
+static void status_init(int fd, uint64_t flash_total, uint64_t verify_total) {
+    g_status = NULL;
+    if (fd < 0) return;
+    sys_ignore_sigpipe();
+    status_state_t *st = (status_state_t *)sys_mmap_shared(4096);
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->status_fd = fd;
+    st->flash_total = flash_total ? flash_total : 1ULL;
+    st->verify_total = verify_total;
+    st->flash_span = verify_total ? 9000U : 9900U;
+    st->verify_span = verify_total ? 900U : 0U;
+    g_status = st;
+}
+
+static void status_step_flash(void) {
+    status_state_t *st = g_status;
+    if (!st || st->pipe_broken) return;
+    uint64_t done = __atomic_add_fetch(&st->flash_done, 1ULL, __ATOMIC_RELAXED);
+    uint64_t tot = st->flash_total;
+    uint32_t val = (done >= tot) ? st->flash_span
+                                 : (uint32_t)((done * (uint64_t)st->flash_span) / tot);
+    status_emit_raw(st, val, 0);
+}
+
+static void status_step_verify(uint64_t bytes) {
+    status_state_t *st = g_status;
+    if (!st || st->pipe_broken || bytes == 0) return;
+    uint64_t done = __atomic_add_fetch(&st->verify_done, bytes, __ATOMIC_RELAXED);
+    uint64_t tot = st->verify_total;
+    uint32_t v = 0;
+    if (tot > 0) {
+        v = (done >= tot) ? st->verify_span
+                          : (uint32_t)((done * (uint64_t)st->verify_span) / tot);
+    }
+    status_emit_raw(st, st->flash_span + v, 0);
+}
+
+static void status_destroy(void) {
+    status_state_t *st = g_status;
+    if (!st) return;
+    g_status = NULL;
+    sys_munmap(st, 4096);
+}
+
+static void status_finish(void) {
+    status_state_t *st = g_status;
+    if (!st) return;
+    status_emit_raw(st, 10000U, 1);
+    status_destroy();
+}
+
 /* Progress goes out as one write() per line: no interleaved partial prints. */
 static void print_progress(int worker, int njobs, uint32_t done, uint32_t nops) {
     char b[128];
@@ -1905,6 +2074,7 @@ static int run_ops(int pfd, uint64_t dstart, uint64_t bsize, uint64_t part_sz,
         if (njobs > 1 && (int)(i % (uint32_t)njobs) != worker) continue;
         if (run_op(pfd, dstart, bsize, part_sz, out_fd, ops[i].op, ops[i].len) < 0) return -1;
         done++;
+        status_step_flash();
         if (done % 16 == 0) {
             sys_fdatasync(out_fd);
             sys_fadvise_dontneed(out_fd, 0, 0);
@@ -1968,13 +2138,8 @@ static int cmd_extract(const char *ppath, const char *target, const char *opath,
     print_u64(1, part_sz >> 20); prints(1, " MiB, ");
     print_u64(1, total_ops); prints(1, " ops)...\n");
 
-    int direct = 0;
-    {
-        const char *pref = "/dev/block/";
-        size_t i = 0;
-        while (pref[i] && opath[i] == pref[i]) i++;
-        direct = (pref[i] == 0 && opath[i] != 0);
-    }
+    int direct = (starts_with(opath, "/dev/block/") && opath[11] != 0) ||
+                 (g_root[0] && starts_with(opath, g_root));
     int out_fd = direct ? sys_open(opath, O_RDWR, 0)
                         : sys_open(opath, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (out_fd < 0) {
@@ -2114,10 +2279,21 @@ typedef struct {
     int full;
 } flash_part_t;
 
-static void sync_all(void) { sc6(SYS_sync, 0, 0, 0, 0, 0, 0); }
+static void sync_all(void) {
+#ifdef __ANDROID_BUILD__
+    sync();
+#else
+    sc6(SYS_sync, 0, 0, 0, 0, 0, 0);
+#endif
+}
 
 static int64_t sys_execve(const char *path, char *const argv[], char *const envp[]) {
+#ifdef __ANDROID_BUILD__
+    int r = execve(path, argv, envp);
+    return r < 0 ? -errno : r;
+#else
     return sc6(SYS_execve, (int64_t)path, (int64_t)argv, (int64_t)envp, 0, 0, 0);
+#endif
 }
 
 /* Run a program without a shell and wait for it.  Returns its exit code. */
@@ -2174,8 +2350,19 @@ static int dev_bytes(const char *p, uint64_t *out) {
     return 0;
 }
 
-/* Monotonic milliseconds from /proc/uptime (no clock syscall numbers). */
+/* Monotonic milliseconds via clock_gettime, with /proc/uptime fallback. */
 static uint64_t uptime_ms(void) {
+#ifdef __ANDROID_BUILD__
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+#else
+    struct { int64_t tv_sec; int64_t tv_nsec; } ts;
+    if (sc6(SYS_clock_gettime, 1 /* CLOCK_MONOTONIC */, (int64_t)&ts, 0, 0, 0, 0) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000LL);
+    }
+#endif
     int fd = sys_open("/proc/uptime", O_RDONLY, 0);
     if (fd < 0) return 0;
     char b[64];
@@ -2198,7 +2385,9 @@ static uint64_t uptime_ms(void) {
 
 /* The slot this recovery booted from, read from the kernel command line. */
 static int active_slot(void) {
-    int fd = sys_open("/proc/cmdline", O_RDONLY, 0);
+    char cmdline_path[512];
+    resolve_path(cmdline_path, sizeof(cmdline_path), "/proc/cmdline");
+    int fd = sys_open(cmdline_path, O_RDONLY, 0);
     if (fd < 0) return 0;
     char b[8192];
     int64_t n = xread_fd(fd, b, sizeof(b) - 1);
@@ -2218,7 +2407,9 @@ static int active_slot(void) {
 
 /* True when dev is the device field of a /proc/mounts line. */
 static int is_mounted_dev(const char *dev) {
-    int fd = sys_open("/proc/mounts", O_RDONLY, 0);
+    char mounts_path[512];
+    resolve_path(mounts_path, sizeof(mounts_path), "/proc/mounts");
+    int fd = sys_open(mounts_path, O_RDONLY, 0);
     if (fd < 0) return 0;
     uint8_t buf[32768];
     int64_t n = xread_fd(fd, buf, sizeof(buf) - 1);
@@ -2234,7 +2425,9 @@ static int is_mounted_dev(const char *dev) {
 
 /* Read one partition's extents from a liblp metadata slot of super. */
 static int super_lookup(int mslot, const char *name, ext_list_t *out) {
-    int fd = sys_open("/dev/block/by-name/super", O_RDONLY, 0);
+    char super_path[512];
+    resolve_path(super_path, sizeof(super_path), "/dev/block/by-name/super");
+    int fd = sys_open(super_path, O_RDONLY, 0);
     if (fd < 0) return -1;
     uint8_t geo[4096];
     if (xpread_fd(fd, geo, sizeof(geo), 4096) != (int64_t)sizeof(geo) ||
@@ -2378,7 +2571,9 @@ static int ufs_boot_lun(int want) {
 
 /* Set the A/B boot slot in the misc bootloader_control block. */
 static int set_slot_misc(int tslot) {
-    int fd = sys_open("/dev/block/by-name/misc", O_RDWR, 0);
+    char misc_path[512];
+    resolve_path(misc_path, sizeof(misc_path), "/dev/block/by-name/misc");
+    int fd = sys_open(misc_path, O_RDWR, 0);
     if (fd < 0) { prints(2, "  slot: cannot open misc\n"); return -1; }
     uint8_t bc[32];
     if (xpread_fd(fd, bc, sizeof(bc), 2048) != (int64_t)sizeof(bc)) {
@@ -2417,7 +2612,7 @@ static int set_slot_misc(int tslot) {
     int rc = xpwrite_fd(fd, bc, 32, 2048) == 32 ? 0 : -1;
     sync_all();
     sys_close(fd);
-    if (rc == 0) rc = ufs_boot_lun(tslot ? 2 : 1);
+    if (rc == 0 && !g_root[0]) rc = ufs_boot_lun(tslot ? 2 : 1);
     return rc;
 }
 
@@ -2485,14 +2680,20 @@ static int verify_dev(const char *dev, uint64_t size, const uint8_t want[32]) {
     sha256_ctx_t sha;
     sha256_init(&sha);
     uint8_t buf[65536];
-    uint64_t off = 0, rem = size;
+    uint64_t off = 0, rem = size, acc = 0;
     while (rem > 0) {
         size_t take = rem > sizeof(buf) ? sizeof(buf) : (size_t)rem;
         if (xpread_fd(fd, buf, take, off) != (int64_t)take) { sys_close(fd); return -1; }
         sha256_update(&sha, buf, take);
         off += (uint64_t)take;
         rem -= take;
+        acc += (uint64_t)take;
+        if (acc >= (1ULL << 20)) {
+            status_step_verify(acc);
+            acc = 0;
+        }
     }
+    if (acc > 0) status_step_verify(acc);
     sys_close(fd);
     uint8_t got[32];
     sha256_final(&sha, got);
@@ -2577,11 +2778,23 @@ static int patch_vbmeta_dev(const char *dev) {
 /* Flash every partition of a full payload into one super slot + boot devices.
  * Returns 0 on success, 1 on a write error, 2 when the payload cannot be
  * flashed here (nothing has been written in that case). */
+static int parse_nonneg_int(const char *s, int *out) {
+    if (!s || s[0] < '0' || s[0] > '9') return -1;
+    uint64_t v = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        v = v * 10U + (uint64_t)(s[i] - '0');
+        if (v > 1048576ULL) return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
 static int cmd_flash(const char *path, int tslot) {
     static flash_part_t parts[MAX_FLASH_PARTS];
     static ext_list_t exts[MAX_FLASH_PARTS];
     char names[MAX_FLASH_PARTS][80];
-    char devs[MAX_FLASH_PARTS][96];
+    char devs[MAX_FLASH_PARTS][512];
     int dynamic[MAX_FLASH_PARTS];
     int np = 0;
     const char *suffix = tslot ? "_b" : "_a";
@@ -2606,8 +2819,9 @@ static int cmd_flash(const char *path, int tslot) {
     /* Preflight: resolve each target and prove its size.  Nothing is written
        until every single target has passed. */
     for (int i = 0; i < np; i++) {
-        char phys[96], slotted[128];
-        path_join(phys, sizeof(phys), "/dev/block/by-name/", parts[i].name);
+        char base_dir[384], phys[448], slotted[512];
+        resolve_path(base_dir, sizeof(base_dir), "/dev/block/by-name/");
+        path_join(phys, sizeof(phys), base_dir, parts[i].name);
         path_join(slotted, sizeof(slotted), phys, suffix);
         dynamic[i] = 0;
         uint64_t sz = 0;
@@ -2618,6 +2832,7 @@ static int cmd_flash(const char *path, int tslot) {
                 return 2;
             }
             size_t l = xstrlen(slotted);
+            if (l >= sizeof(devs[i])) return 2;
             memcpy(devs[i], slotted, l + 1);
             memcpy(names[i], parts[i].name, xstrlen(parts[i].name) + 1);
             continue;
@@ -2648,8 +2863,22 @@ static int cmd_flash(const char *path, int tslot) {
                 return 2;
             }
         }
-        path_join(devs[i], sizeof(devs[i]), "/dev/block/mapper/", names[i]);
+        {
+            char map_dir[384];
+            resolve_path(map_dir, sizeof(map_dir), "/dev/block/mapper/");
+            path_join(devs[i], sizeof(devs[i]), map_dir, names[i]);
+        }
         dynamic[i] = 1;
+    }
+
+    {
+        uint64_t total_flash_ops = 0, total_verify_bytes = 0;
+        for (int i = 0; i < np; i++) {
+            total_flash_ops += parts[i].ops;
+            if (parts[i].has_hash) total_verify_bytes += parts[i].size;
+        }
+        status_init(g_status_fd, total_flash_ops, total_verify_bytes);
+        status_emit_raw(g_status, 0U, 1);
     }
 
     /* Write.  Each partition goes straight into its block device. */
@@ -2680,7 +2909,7 @@ static int cmd_flash(const char *path, int tslot) {
             break;
         }
     }
-    if (fails) { sync_all(); return 1; }
+    if (fails) { status_destroy(); sync_all(); return 1; }
 
     sync_all();
 
@@ -2690,7 +2919,7 @@ static int cmd_flash(const char *path, int tslot) {
         prints(1, "  verify "); prints(1, parts[i].name); prints(1, "\n");
         if (verify_dev(devs[i], parts[i].size, parts[i].hash) != 0) fails = 1;
     }
-    if (fails) { prints(2, "payload_tool: verification failed\n"); return 1; }
+    if (fails) { status_destroy(); prints(2, "payload_tool: verification failed\n"); return 1; }
 
     /* Disable AVB verification on any vbmeta partition we just flashed. */
     for (int i = 0; i < np; i++) {
@@ -2707,6 +2936,8 @@ static int cmd_flash(const char *path, int tslot) {
     } else {
         prints(2, "  slot: misc update skipped\n");
     }
+
+    status_finish();
 
     {
         uint64_t ms = uptime_ms() - t0;
@@ -2736,6 +2967,14 @@ static int sideload_wrapper(int argc, char **argv) {
             ppath = a;
         } else if (starts_with(a, "--offset=")) {
             offset = parse_u64(a + 9);
+        } else if (starts_with(a, "--status_fd=")) {
+            int fd = -1;
+            if (parse_nonneg_int(a + 12, &fd) == 0) g_status_fd = fd;
+        } else if (xstrcmp(a, "--status_fd") == 0 && i + 1 < argc) {
+            int fd = -1;
+            if (parse_nonneg_int(argv[++i], &fd) == 0) g_status_fd = fd;
+        } else if (starts_with(a, "--root=")) {
+            g_root = a + 7;
         } else if (xstrcmp(a, "--sideload") == 0 || xstrcmp(a, "--network") == 0) {
             sideload = 1;
         }
@@ -2763,8 +3002,12 @@ static int sideload_wrapper(int argc, char **argv) {
         }
     }
 
-    prints(1, "payload_tool: handing over to update_engine_sideload.orig\n");
-    sys_execve("/system/bin/update_engine_sideload.orig", argv, NULL);
+    {
+        char orig_path[512];
+        resolve_path(orig_path, sizeof(orig_path), "/system/bin/update_engine_sideload.orig");
+        prints(1, "payload_tool: handing over to update_engine_sideload.orig\n");
+        sys_execve(orig_path, argv, g_envp);
+    }
     prints(2, "payload_tool: cannot exec update_engine_sideload.orig\n");
     return 1;
 }
@@ -2776,7 +3019,16 @@ static uint64_t parse_u64(const char *s) {
     return v;
 }
 
+#ifdef __ANDROID_BUILD__
+extern char **environ;
+#endif
+
 int main(int argc, char **argv) {
+#ifdef __ANDROID_BUILD__
+    g_envp = environ;
+#else
+    if (argc >= 0 && argv) g_envp = &argv[argc + 1];
+#endif
     /* TWRP runs /system/bin/update_engine_sideload on Install. */
     if (argv && argv[0] && ends_with(argv[0], "update_engine_sideload")) {
         return sideload_wrapper(argc, argv);
