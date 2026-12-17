@@ -228,12 +228,13 @@ class PayloadToolProgressTests(unittest.TestCase):
     def _assert_valid_progress_and_writes(self, rc, pipe_text, stdout_text, stderr_text, root, expected):
         self.assertEqual(rc, 0, msg=f"rc={rc}\nstdout:\n{stdout_text}\nstderr:\n{stderr_text}")
         lines = [ln for ln in pipe_text.splitlines() if ln.strip()]
-        self.assertGreaterEqual(len(lines), 4, msg=f"Too few progress lines: {lines!r}")
+        self.assertGreaterEqual(len(lines), 5, msg=f"Too few progress lines: {lines!r}")
         self.assertNotIn("global_progress", pipe_text)
+        self.assertEqual(lines[0], "progress 1.0 0", msg=f"Expected 'progress 1.0 0' first, got {lines!r}")
 
         pat = re.compile(r"^set_progress (\d\.\d{4})$")
         vals = []
-        for ln in lines:
+        for ln in lines[1:]:
             m = pat.match(ln)
             self.assertIsNotNone(m, msg=f"Invalid progress line: {ln!r}")
             vals.append(float(m.group(1)))
@@ -294,6 +295,7 @@ class PayloadToolProgressTests(unittest.TestCase):
         )
         os.close(w_fd)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertRegex(proc.stderr, r"payload_tool: status_fd=\d+ write failed errno=32")
         with open(os.path.join(root, "dev", "block", "by-name", "boot_b"), "rb") as f:
             self.assertEqual(f.read(len(expected["boot"])), expected["boot"])
 

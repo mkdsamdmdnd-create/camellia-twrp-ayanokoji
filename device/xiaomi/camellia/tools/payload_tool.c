@@ -1941,6 +1941,7 @@ typedef struct {
     int status_fd;
     volatile int lock;
     volatile int pipe_broken;
+    volatile int err_logged;
     int started;
     uint32_t last_val;      /* 0..10000 -> 0.0000..1.0000 */
     uint64_t last_emit_ms;
@@ -1953,6 +1954,31 @@ typedef struct {
 } status_state_t;
 
 static status_state_t *g_status = NULL;
+
+static int status_write_all(int fd, const void *buf, size_t n, int *out_err) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < n) {
+        int64_t w = sys_write(fd, p + off, n - off);
+        if (w == -4) continue;
+        if (w <= 0) {
+            if (out_err) *out_err = (w < 0) ? (int)(-w) : 0;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static void status_log_write_fail(status_state_t *st, int err) {
+    if (__atomic_exchange_n(&st->err_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+        prints(2, "payload_tool: status_fd=");
+        print_u64(2, (uint64_t)st->status_fd);
+        prints(2, " write failed errno=");
+        print_u64(2, (uint64_t)err);
+        prints(2, "\n");
+    }
+}
 
 static void format_set_progress(char *buf, uint32_t val10000) {
     if (val10000 > 10000U) val10000 = 10000U;
@@ -1983,9 +2009,11 @@ static void status_emit_raw(status_state_t *st, uint32_t val, int force) {
         }
         if (should) {
             char line[20];
+            int err = 0;
             format_set_progress(line, val);
-            if (xwrite_fd(st->status_fd, line, sizeof(line)) < 0) {
+            if (status_write_all(st->status_fd, line, sizeof(line), &err) < 0) {
                 st->pipe_broken = 1;
+                status_log_write_fail(st, err);
             } else {
                 st->started = 1;
                 st->last_val = val;
@@ -2009,6 +2037,15 @@ static void status_init(int fd, uint64_t flash_total, uint64_t verify_total) {
     st->flash_span = verify_total ? 9000U : 9900U;
     st->verify_span = verify_total ? 900U : 0U;
     g_status = st;
+    /* Switch TWRP from indeterminate spinner to determinate 0..100% progress. */
+    {
+        static const char init_cmd[] = "progress 1.0 0\n";
+        int err = 0;
+        if (status_write_all(st->status_fd, init_cmd, sizeof(init_cmd) - 1, &err) < 0) {
+            st->pipe_broken = 1;
+            status_log_write_fail(st, err);
+        }
+    }
 }
 
 static void status_step_flash(void) {
